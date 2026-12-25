@@ -152,6 +152,128 @@ func TestExecReportsBackgroundFailure(t *testing.T) {
 
 // --- Panics ---
 
+// --- Queries whose context ends ---
+
+func TestQueryStopsWhenContextEnds(t *testing.T) {
+	run := map[string]func(ctx context.Context, db *sql.DB) error{
+		"query": func(ctx context.Context, db *sql.DB) error {
+			rows, err := db.QueryContext(ctx, "SELECT * FROM t")
+			if err == nil {
+				rows.Close()
+			}
+			return err
+		},
+		"exec": func(ctx context.Context, db *sql.DB) error {
+			_, err := db.ExecContext(ctx, "INSERT INTO t VALUES (1)")
+			return err
+		},
+	}
+	for _, transport := range []string{"binary", "http"} {
+		for name, fn := range run {
+			for _, expected := range []error{context.DeadlineExceeded, context.Canceled} {
+				t.Run(transport+"/"+name+"/"+expected.Error(), func(t *testing.T) {
+					hive := &fakeHive{}
+					var dsn string
+					if transport == "binary" {
+						dsn = binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))
+					} else {
+						dsn = httpDSN(hive.serveHTTP(t, nil))
+					}
+					db := openDB(t, dsn)
+					if err := db.Ping(); err != nil {
+						t.Fatal(err)
+					}
+					hive.read(func() { hive.queryTime = 3 * time.Second })
+
+					ctx, cancel := context.WithCancel(context.Background())
+					if expected == context.DeadlineExceeded {
+						ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
+					} else {
+						time.AfterFunc(300*time.Millisecond, cancel)
+					}
+					defer cancel()
+
+					start := time.Now()
+					err := fn(ctx, db)
+					if !errors.Is(err, expected) {
+						t.Errorf("got error %v, want %v", err, expected)
+					}
+					if elapsed := time.Since(start); elapsed > 2*time.Second {
+						t.Errorf("it returned after %s, it should do it when the context ends", elapsed)
+					}
+					hive.read(func() {
+						if hive.cancelCalls != 1 || hive.openOperations != 0 {
+							t.Errorf("the query should be cancelled and closed in the server, cancelled=%d open=%d",
+								hive.cancelCalls, hive.openOperations)
+						}
+						hive.queryTime = 0
+					})
+
+					// The connection can still be used
+					if _, err := db.Exec("INSERT INTO t VALUES (2)"); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestQueryThatFinishesInTime(t *testing.T) {
+	hive := &fakeHive{queryTime: 300 * time.Millisecond}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var id int
+	if err := db.QueryRowContext(ctx, "SELECT * FROM t").Scan(&id); err != nil || id != 1 {
+		t.Fatalf("got id=%d err=%v", id, err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	hive.read(func() {
+		if hive.cancelCalls != 0 || hive.openOperations != 0 {
+			t.Errorf("cancelled=%d open=%d, want 0 and 0", hive.cancelCalls, hive.openOperations)
+		}
+	})
+}
+
+func TestQueryThatFailsWithContext(t *testing.T) {
+	hive := &fakeHive{onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+		resp := operationInState(hiveserver.TOperationState_ERROR_STATE)
+		message := "disk quota exceeded"
+		resp.ErrorMessage = &message
+		return resp
+	}}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := db.QueryContext(ctx, "SELECT * FROM t")
+	if err == nil || !strings.Contains(err.Error(), "disk quota exceeded") {
+		t.Fatalf("expected the error of the query, got: %v", err)
+	}
+	hive.read(func() {
+		if hive.openOperations != 0 {
+			t.Errorf("%d operations were left open in the server", hive.openOperations)
+		}
+	})
+}
+
+func TestQueryWithoutDeadlineIsSynchronous(t *testing.T) {
+	hive := &fakeHive{}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	rows, err := db.Query("SELECT * FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows.Close()
+	hive.read(func() {
+		if hive.asyncCalls != 0 || hive.statusCalls != 0 {
+			t.Errorf("async=%d status=%d, want 0 and 0", hive.asyncCalls, hive.statusCalls)
+		}
+	})
+}
+
 func TestInvalidConfigurationReturnsError(t *testing.T) {
 	hive := &fakeHive{}
 	port := strconv.Itoa(hive.serveBinary(t, "127.0.0.1:0").port())

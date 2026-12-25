@@ -476,8 +476,6 @@ func (c *cursor) exec(ctx context.Context, query string) {
 // execute sends a query to hive for execution with a context
 func (c *cursor) execute(ctx context.Context, query string) {
 	c.executeSync(ctx, query)
-	// We cannot trust in setting executeReq.RunAsync = true
-	// because if the context ends the operation can't be cancelled cleanly
 	if c.Err != nil {
 		if c.state == _CONTEXT_DONE {
 			c.handleDoneContext(ctx)
@@ -485,13 +483,14 @@ func (c *cursor) execute(ctx context.Context, query string) {
 		return
 	}
 
-	if c.Err != nil {
-		if c.state == _CONTEXT_DONE {
-			c.handleDoneContext(ctx)
-		} else if c.state == _ERROR {
-			c.Err = errors.New("Probably the context was over when passed to execute. This probably resulted in the message being sent but we didn't get an operation handle so it's most likely a bug in thrift")
+	if canEnd(ctx) {
+		if err := c.waitForCompletion(ctx); err != nil {
+			// The caller won't get anything to close, so the operation has to be closed here
+			c.resetState(ctx)
+			c.Err = err
+			c.state = _FINISHED
+			return
 		}
-		return
 	}
 
 	// Flush logs after execution is finished
@@ -523,7 +522,14 @@ func (c *cursor) handleDoneContext(ctx context.Context) {
 	c.state = _FINISHED
 }
 
-// executeSync sends a query to hive for execution with a context
+// canEnd returns whether the context has a deadline or can be cancelled
+func canEnd(ctx context.Context) bool {
+	return ctx.Done() != nil
+}
+
+// executeSync sends a query to hive for execution with a context. The server replies when the query is
+// finished, except if the context can end. Then it replies as soon as the query starts and the caller has
+// to wait for it, because the context is ignored while waiting for a reply.
 func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.resetState(ctx)
 
@@ -532,7 +538,7 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.conn.clientMu.Lock()
 	executeReq.SessionHandle = c.conn.sessionHandle
 	executeReq.Statement = query
-	executeReq.RunAsync = false
+	executeReq.RunAsync = canEnd(ctx)
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
 	responseExecute, c.Err = c.conn.client.ExecuteStatement(ctx, executeReq)
@@ -567,6 +573,7 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 
 // waitForCompletion waits until the operation is finished. HiveServer2 doesn't reply to a synchronous
 // request until then, but other servers like Impala reply as soon as the operation is started.
+// If the context ends before, it cancels the operation and returns the error of the context.
 func (c *cursor) waitForCompletion(ctx context.Context) error {
 	for {
 		statusRequest := hiveserver.NewTGetOperationStatusReq()
@@ -575,6 +582,10 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		response, err := c.conn.client.GetOperationStatus(ctx, statusRequest)
 		c.conn.clientMu.Unlock()
 		if err != nil {
+			if ctx.Err() != nil {
+				c.cancel()
+				return ctx.Err()
+			}
 			return err
 		}
 		if !success(safeStatus(response.GetStatus())) {
@@ -1193,9 +1204,10 @@ func (c *cursor) cancel() {
 	cancelRequest := hiveserver.NewTCancelOperationReq()
 	cancelRequest.OperationHandle = c.operationHandle
 	var responseCancel *hiveserver.TCancelOperationResp
-	// This context is simply ignored
+	ctx, stop := context.WithTimeout(context.Background(), closeSessionTimeout)
+	defer stop()
 	c.conn.clientMu.Lock()
-	responseCancel, c.Err = c.conn.client.CancelOperation(context.Background(), cancelRequest)
+	responseCancel, c.Err = c.conn.client.CancelOperation(ctx, cancelRequest)
 	c.conn.clientMu.Unlock()
 	if c.Err != nil {
 		return
@@ -1223,6 +1235,12 @@ func (c *cursor) resetState(ctx context.Context) error {
 		closeRequest := hiveserver.NewTCloseOperationReq()
 		closeRequest.OperationHandle = c.operationHandle
 
+		if ctx.Err() != nil {
+			// The operation has to be closed also when the context is over
+			var stop context.CancelFunc
+			ctx, stop = context.WithTimeout(context.WithoutCancel(ctx), closeSessionTimeout)
+			defer stop()
+		}
 		c.conn.clientMu.Lock()
 		responseClose, err := c.conn.client.CloseOperation(ctx, closeRequest)
 		c.conn.clientMu.Unlock()

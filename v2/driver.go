@@ -86,6 +86,20 @@ type sqlConnection struct {
 	conn *connection
 }
 
+// If the methods don't have the exact signature database/sql doesn't use them, and the context is lost
+var (
+	_ driver.ExecerContext  = (*sqlConnection)(nil)
+	_ driver.QueryerContext = (*sqlConnection)(nil)
+)
+
+func namedValues(args []driver.Value) []driver.NamedValue {
+	named := make([]driver.NamedValue, len(args))
+	for i, value := range args {
+		named[i] = driver.NamedValue{Ordinal: i + 1, Value: value}
+	}
+	return named
+}
+
 // Close invalidates and potentially stops any current
 // prepared statements and transactions, marking this
 // connection as no longer in use.
@@ -116,11 +130,11 @@ func (c *sqlConnection) PrepareContext(ctx context.Context, query string) (drive
 // Exec executes a query that doesn't return rows.
 // Implements driver.Execer
 func (c *sqlConnection) Exec(query string, args []driver.Value) (driver.Result, error) {
-	return c.ExecContext(context.Background(), query, args)
+	return c.ExecContext(context.Background(), query, namedValues(args))
 }
 
 // ExecContext executes a query that doesn't return rows.
-func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []driver.Value) (driver.Result, error) {
+func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
 	if len(args) > 0 {
 		return nil, fmt.Errorf("query parameters are not supported by Hive")
 	}
@@ -132,8 +146,11 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	}
 	// The operation uses resources in the server until it's closed
 	defer cursor.close(ctx)
-	if err := cursor.waitForCompletion(ctx); err != nil {
-		return nil, err
+	if !canEnd(ctx) {
+		// Otherwise exec has already waited
+		if err := cursor.waitForCompletion(ctx); err != nil {
+			return nil, err
+		}
 	}
 	return &result{modifiedRowCount: cursor.operationHandle.ModifiedRowCount}, nil
 }
@@ -141,11 +158,11 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 // Query executes a query that may return rows.
 // Implements driver.Queryer
 func (c *sqlConnection) Query(query string, args []driver.Value) (driver.Rows, error) {
-	return c.QueryContext(context.Background(), query, args)
+	return c.QueryContext(context.Background(), query, namedValues(args))
 }
 
 // QueryContext executes a query that may return rows.
-func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []driver.Value) (driver.Rows, error) {
+func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	if len(args) > 0 {
 		return nil, fmt.Errorf("query parameters are not supported by Hive")
 	}
