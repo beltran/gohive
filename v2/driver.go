@@ -39,15 +39,20 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 	config.TransportMode = dsn.TransportMode
 	config.Service = dsn.Service
 	config.HiveConfiguration = dsn.HiveConfiguration
+	if dsn.HTTPPath != "" {
+		config.HTTPPath = dsn.HTTPPath
+	}
 
 	// Configure SSL if paths are provided
-	if dsn.SSLCertFile != "" && dsn.SSLKeyFile != "" {
-		tlsConfig, err := getTlsConfiguration(dsn.SSLCertFile, dsn.SSLKeyFile)
+	if dsn.SSLCertFile != "" || dsn.SSLKeyFile != "" {
+		config.TLSConfig, err = Config{
+			SSLCertFile:     dsn.SSLCertFile,
+			SSLKeyFile:      dsn.SSLKeyFile,
+			SSLInsecureSkip: dsn.SSLInsecureSkip,
+		}.tlsConfig()
 		if err != nil {
-			return nil, fmt.Errorf("failed to configure SSL: %v", err)
+			return nil, err
 		}
-		tlsConfig.InsecureSkipVerify = dsn.SSLInsecureSkip
-		config.TLSConfig = tlsConfig
 	}
 
 	return &connector{host: dsn.Host, port: dsn.Port, auth: dsn.Auth, config: config}, nil
@@ -125,7 +130,12 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	if cursor.error() != nil {
 		return nil, cursor.error()
 	}
-	return &result{cursor: cursor, query: query}, nil
+	// The operation uses resources in the server until it's closed
+	defer cursor.close(ctx)
+	if err := cursor.waitForCompletion(ctx); err != nil {
+		return nil, err
+	}
+	return &result{modifiedRowCount: cursor.operationHandle.ModifiedRowCount}, nil
 }
 
 // Query executes a query that may return rows.
@@ -150,8 +160,7 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 
 // result implements driver.Result
 type result struct {
-	cursor *cursor
-	query  string
+	modifiedRowCount *float64
 }
 
 // LastInsertId returns the database's auto-generated ID
@@ -162,8 +171,8 @@ func (r *result) LastInsertId() (int64, error) {
 
 // RowsAffected returns the number of rows affected by the query.
 func (r *result) RowsAffected() (int64, error) {
-	if r.cursor.operationHandle != nil && r.cursor.operationHandle.ModifiedRowCount != nil {
-		return int64(*r.cursor.operationHandle.ModifiedRowCount), nil
+	if r.modifiedRowCount != nil {
+		return int64(*r.modifiedRowCount), nil
 	}
 	return 0, driver.ErrSkip
 }
@@ -173,15 +182,28 @@ type rows struct {
 	cursor           *cursor
 	ctx              context.Context
 	description      [][]string
+	descriptionErr   error
 	descriptionValid bool
+}
+
+// loadDescription gets the names and types of the columns from the server the first time it's called.
+// The methods that need them can't return an error, so it's kept for Next to return it.
+func (r *rows) loadDescription() {
+	if r.descriptionValid {
+		return
+	}
+	r.descriptionValid = true
+	if r.cursor.operationHandle != nil && !r.cursor.operationHandle.HasResultSet {
+		return
+	}
+	r.cursor.Err = nil
+	r.description = r.cursor.description(r.ctx)
+	r.descriptionErr = r.cursor.Err
 }
 
 // Columns returns the names of the columns.
 func (r *rows) Columns() []string {
-	if !r.descriptionValid {
-		r.description = r.cursor.description(r.ctx)
-		r.descriptionValid = true
-	}
+	r.loadDescription()
 	columns := make([]string, len(r.description))
 	for i, col := range r.description {
 		columns[i] = col[0]
@@ -204,22 +226,21 @@ func (r *rows) Next(dest []driver.Value) error {
 		return io.EOF
 	}
 
-	if !r.cursor.hasMore(r.ctx) {
+	if r.descriptionErr != nil {
+		return r.descriptionErr
+	}
+
+	hasMore := r.cursor.hasMore(r.ctx)
+	if r.cursor.Err != nil {
+		return r.cursor.Err
+	}
+	if !hasMore {
 		return io.EOF
 	}
 
 	// Fetch the row directly into the destination slice
 	r.cursor.fetchOneDriver(r.ctx, dest)
-	if r.cursor.Err != nil {
-		return r.cursor.Err
-	}
-
-	if !r.descriptionValid {
-		r.description = r.cursor.description(r.ctx)
-		r.descriptionValid = true
-	}
-
-	return nil
+	return r.cursor.Err
 }
 
 // ColumnTypeScanType returns the scan type for the given column index
@@ -227,11 +248,8 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 	if r.cursor == nil {
 		return nil
 	}
-	if !r.descriptionValid {
-		r.description = r.cursor.description(r.ctx)
-		r.descriptionValid = true
-	}
-	if r.cursor.Err != nil || index >= len(r.description) {
+	r.loadDescription()
+	if index >= len(r.description) {
 		return nil
 	}
 	colType := strings.TrimSuffix(strings.ToUpper(r.description[index][1]), "_TYPE")
@@ -265,10 +283,7 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 
 // ColumnTypeDatabaseTypeName returns the database system type name.
 func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
-	if !r.descriptionValid {
-		r.description = r.cursor.description(r.ctx)
-		r.descriptionValid = true
-	}
+	r.loadDescription()
 	if index >= len(r.description) {
 		return ""
 	}

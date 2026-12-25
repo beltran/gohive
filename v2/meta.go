@@ -32,52 +32,49 @@ func NewMetastoreConnectConfiguration() *MetastoreConnectConfiguration {
 
 // Open connection to the metastore.
 func ConnectToMetastore(host string, port int, auth string, configuration *MetastoreConnectConfiguration) (client *HiveMetastoreClient, err error) {
-	addr := fmt.Sprintf("%s:%d", host, port)
-	socket, err := thrift.NewTSocket(addr)
-	if err != nil {
-		return nil, fmt.Errorf("error resolving address %s: %v", host, err)
+	if configuration == nil {
+		configuration = NewMetastoreConnectConfiguration()
+	}
+	if configuration.TransportMode != "binary" {
+		return nil, fmt.Errorf("unrecognized transport mode %q", configuration.TransportMode)
 	}
 
+	socket := thrift.NewTSocketConf(joinHostPort(host, port), nil)
 	if err = socket.Open(); err != nil {
-		return
+		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			socket.Close()
+		}
+	}()
 
 	var transport thrift.TTransport
-
-	if configuration.TransportMode == "binary" {
-		if auth == "KERBEROS" {
-			saslConfiguration := map[string]string{"service": "hive", "javax.security.sasl.qop": auth, "javax.security.sasl.server.authentication": "true"}
-			transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, defaultMaxLength)
-			if err != nil {
-				return
-			}
-		} else if auth == "NONE" {
-			if configuration.Password == "" {
-				configuration.Password = "x"
-			}
-			var _user *user.User
-			if configuration.Username == "" {
-				_user, err = user.Current()
-				if err != nil {
-					return
-				}
-				configuration.Username = strings.Replace(_user.Name, " ", "", -1)
-			}
-			saslConfiguration := map[string]string{"username": configuration.Username, "password": configuration.Password}
-			transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, defaultMaxLength)
-			if err != nil {
-				return
-			}
-		} else if auth == "NOSASL" {
-			transport = thrift.NewTBufferedTransport(socket, 4096)
-			if transport == nil {
-				return nil, fmt.Errorf("BufferedTransport was nil")
-			}
-		} else {
-			panic("Unrecognized auth")
+	switch auth {
+	case "KERBEROS":
+		saslConfiguration := map[string]string{"service": "hive", "javax.security.sasl.qop": auth, "javax.security.sasl.server.authentication": "true"}
+		transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, defaultMaxLength)
+	case "NONE":
+		username, password := configuration.Username, configuration.Password
+		if password == "" {
+			password = "x"
 		}
-	} else {
-		panic("Unrecognized transport mode " + configuration.TransportMode)
+		if username == "" {
+			_user, err := user.Current()
+			if err != nil {
+				return nil, err
+			}
+			username = strings.Replace(_user.Name, " ", "", -1)
+		}
+		saslConfiguration := map[string]string{"username": username, "password": password}
+		transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, defaultMaxLength)
+	case "NOSASL":
+		transport = thrift.NewTBufferedTransport(socket, 4096)
+	default:
+		err = fmt.Errorf("unrecognized auth %q", auth)
+	}
+	if err != nil {
+		return nil, err
 	}
 
 	protocolFactory := thrift.NewTBinaryProtocolFactoryDefault()
@@ -86,7 +83,7 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 	c := hive_metastore.NewThriftHiveMetastoreClient(thrift.NewTStandardClient(iprot, oprot))
 	if !transport.IsOpen() {
 		if err = transport.Open(); err != nil {
-			return
+			return nil, err
 		}
 	}
 	return &HiveMetastoreClient{
