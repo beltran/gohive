@@ -622,8 +622,8 @@ func TestConfigurationCanBeShared(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	if configuration.Username != "" || configuration.Password != "" {
-		t.Errorf("the configuration was modified: %q %q", configuration.Username, configuration.Password)
+	if configuration.Username == "" || configuration.Password != "x" {
+		t.Errorf("the configuration should have the default credentials: %q %q", configuration.Username, configuration.Password)
 	}
 }
 
@@ -927,6 +927,19 @@ func TestTLS(t *testing.T) {
 	t.Run("DialContext already uses TLS", func(t *testing.T) {
 		configuration := configuration()
 		configuration.DialContext = (&tls.Dialer{Config: configuration.TLSConfig}).DialContext
+		check(t, port, configuration)
+	})
+	t.Run("DialContext already uses TLS and returns another type", func(t *testing.T) {
+		type wrapper struct{ *tls.Conn }
+		configuration := configuration()
+		dialTLS := (&tls.Dialer{Config: configuration.TLSConfig}).DialContext
+		configuration.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialTLS(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			return wrapper{conn.(*tls.Conn)}, nil
+		}
 		check(t, port, configuration)
 	})
 	// Thrift accepts it unless the configuration says otherwise, and there are old servers that need it

@@ -28,6 +28,8 @@ const DEFAULT_FETCH_SIZE int64 = 1000
 const ZOOKEEPER_DEFAULT_NAMESPACE = "hiveserver2"
 const DEFAULT_MAX_LENGTH = 16384000
 
+// DialContextFunc opens the connection with Hive. If the configuration has a TLSConfig, TLS is started in
+// that connection unless it already uses it, that is, unless it's a *tls.Conn or a type that embeds it.
 type DialContextFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 
 // Connection holds the information for getting a cursor to hive.
@@ -239,24 +241,30 @@ func joinHostPort(host string, port int) string {
 	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
-// credentialsOrDefault returns the username and the password to use when they may not be configured
-func credentialsOrDefault(username, password string) (string, string, error) {
-	if username == "" {
+// credentialsMu is needed because goroutines that are connecting can share the configuration
+var credentialsMu sync.Mutex
+
+// fillCredentials writes the default username and password to a configuration that doesn't have them.
+// It returns the ones to use.
+func fillCredentials(username, password *string) (string, string, error) {
+	credentialsMu.Lock()
+	defer credentialsMu.Unlock()
+	if *username == "" {
 		_user, err := user.Current()
 		if err != nil {
 			return "", "", errors.WithMessage(err, "Can't determine the username")
 		}
-		username = strings.Replace(_user.Name, " ", "", -1)
-		if username == "" {
+		*username = strings.Replace(_user.Name, " ", "", -1)
+		if *username == "" {
 			// Name is the full name, it's normal that a user in a container doesn't have it
-			username = _user.Username
+			*username = _user.Username
 		}
 	}
 	// password may not matter but can't be empty
-	if password == "" {
-		password = "x"
+	if *password == "" {
+		*password = "x"
 	}
-	return username, password, nil
+	return *username, *password, nil
 }
 
 // tlsConfiguration returns nil if TLS isn't used
@@ -305,8 +313,10 @@ func openSocket(ctx context.Context, host string, port int, configuration *Conne
 	if err != nil {
 		return nil, err
 	}
-	// Thrift doesn't start TLS in a connection that is already open. The dial function may have done it.
-	if _, ok := netConn.(*tls.Conn); !ok && tlsConfig != nil {
+	// Thrift doesn't start TLS in a connection that is already open. The dial function may have done it,
+	// and *tls.Conn can be embedded in another type.
+	_, usesTLS := netConn.(interface{ ConnectionState() tls.ConnectionState })
+	if !usesTLS && tlsConfig != nil {
 		if tlsConfig.ServerName == "" {
 			tlsConfig.ServerName = host
 		}
@@ -438,8 +448,7 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	if configuration == nil {
 		configuration = NewConnectConfiguration()
 	}
-	// The defaults aren't written to the configuration because it can be shared by several connections
-	username, password, err := credentialsOrDefault(configuration.Username, configuration.Password)
+	username, password, err := fillCredentials(&configuration.Username, &configuration.Password)
 	if err != nil {
 		return nil, err
 	}

@@ -60,7 +60,7 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 			return nil, err
 		}
 	} else if auth == "NONE" {
-		username, password, err := credentialsOrDefault(configuration.Username, configuration.Password)
+		username, password, err := fillCredentials(&configuration.Username, &configuration.Password)
 		if err != nil {
 			return nil, err
 		}
