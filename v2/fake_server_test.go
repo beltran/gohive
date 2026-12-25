@@ -30,6 +30,12 @@ type fakeHive struct {
 	statusCalls    int
 	metadataCalls  int
 	fetchCalls     int
+	asyncCalls     int
+	cancelCalls    int
+
+	// How long the queries take. Like in Hive, a request that isn't async waits for the query.
+	queryTime time.Duration
+	started   time.Time
 
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
@@ -88,8 +94,15 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 }
 
 func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecuteStatementReq) (*hiveserver.TExecuteStatementResp, error) {
+	if queryTime := f.currentQueryTime(); !req.RunAsync {
+		time.Sleep(queryTime)
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.started = time.Now()
+	if req.RunAsync {
+		f.asyncCalls++
+	}
 	f.statements = append(f.statements, req.Statement)
 	resp := &hiveserver.TExecuteStatementResp{
 		Status: okStatus(),
@@ -115,11 +128,21 @@ func (f *fakeHive) GetOperationStatus(ctx context.Context, req *hiveserver.TGetO
 	if f.onStatus != nil {
 		return f.onStatus(f.statusCalls), nil
 	}
+	if f.asyncCalls > 0 && time.Since(f.started) < f.queryTime {
+		return operationInState(hiveserver.TOperationState_RUNNING_STATE), nil
+	}
 	return operationInState(hiveserver.TOperationState_FINISHED_STATE), nil
 }
 
 func operationInState(state hiveserver.TOperationState) *hiveserver.TGetOperationStatusResp {
 	return &hiveserver.TGetOperationStatusResp{Status: okStatus(), OperationState: &state}
+}
+
+func (f *fakeHive) CancelOperation(ctx context.Context, req *hiveserver.TCancelOperationReq) (*hiveserver.TCancelOperationResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelCalls++
+	return &hiveserver.TCancelOperationResp{Status: okStatus()}, nil
 }
 
 func (f *fakeHive) CloseOperation(ctx context.Context, req *hiveserver.TCloseOperationReq) (*hiveserver.TCloseOperationResp, error) {
@@ -301,4 +324,9 @@ func binaryDSN(listener *trackingListener) string {
 
 func httpDSN(listener *trackingListener) string {
 	return "hive://user:pass@127.0.0.1:" + strconv.Itoa(listener.port()) + "/default?auth=NONE&transport=http"
+}
+
+func (f *fakeHive) currentQueryTime() (queryTime time.Duration) {
+	f.read(func() { queryTime = f.queryTime })
+	return
 }

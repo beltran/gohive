@@ -903,10 +903,13 @@ func TestSmallFetchSize(t *testing.T) {
 }
 
 func TestWithContextSync(t *testing.T) {
-	if os.Getenv("SKIP_UNSTABLE") == "1" {
-		return
-	}
 	connection, cursor, tableName := prepareTable(t, 0, 1000)
+
+	// With this Hive takes at least two seconds, even if the table is empty
+	cursor.exec(context.Background(), "SET hive.exec.parallel=true")
+	if cursor.error() != nil {
+		t.Fatal(cursor.error())
+	}
 
 	values := []int{0, 0, 0, 200, 200, 200, 300, 400, 100, 500, 1000}
 
