@@ -67,7 +67,7 @@ import (
     "log"
     "os"
 
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
 func main() {

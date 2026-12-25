@@ -14,7 +14,7 @@ import (
 type Config struct {
 	Host              string
 	Port              int
-	Auth              string // "NONE", "KERBEROS", "NOSASL", etc.
+	Auth              string // "NONE" (default), "KERBEROS", "NOSASL", etc.
 	Username          string
 	Password          string
 	Database          string
@@ -53,7 +53,7 @@ func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	connCfg.Password = c.cfg.Password
 	connCfg.Database = c.cfg.Database
 	if c.cfg.TransportMode != "" {
-	    connCfg.TransportMode = c.cfg.TransportMode
+		connCfg.TransportMode = c.cfg.TransportMode
 	}
 	if c.cfg.HTTPPath != "" {
 		connCfg.HTTPPath = c.cfg.HTTPPath
@@ -62,43 +62,58 @@ func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if connCfg.Service == "" {
 		connCfg.Service = "hive"
 	}
-	connCfg.TLSConfig = c.cfg.TLSConfig
 	connCfg.HiveConfiguration = c.cfg.HiveConfiguration
 
-	// Fallback: build TLS config from cert/key files if TLSConfig not provided directly
-	if connCfg.TLSConfig == nil {
+	tlsConfig, err := c.cfg.tlsConfig()
+	if err != nil {
+		return nil, err
+	}
+	connCfg.TLSConfig = tlsConfig
 
-		if c.cfg.SSLCertFile != "" && c.cfg.SSLKeyFile != "" {
-			tlsConfig, err := getTlsConfiguration(c.cfg.SSLCertFile, c.cfg.SSLKeyFile)
-			if err != nil {
-				return nil, fmt.Errorf("failed to configure SSL: %v", err)
-			}
-			tlsConfig.InsecureSkipVerify = c.cfg.SSLInsecureSkip
-			connCfg.TLSConfig = tlsConfig
-		} else if c.cfg.SSLCAFile != "" {
-
-			caPEM, err := os.ReadFile(c.cfg.SSLCAFile)
-			if err != nil {
-				return nil, fmt.Errorf("invalid ca path: %s (%w)", c.cfg.SSLCAFile, err)
-			}
-			pool := x509.NewCertPool()
-			if !pool.AppendCertsFromPEM(caPEM) {
-				return nil, fmt.Errorf("invalid certification %q", c.cfg.SSLCAFile)
-			}
-			connCfg.TLSConfig = &tls.Config{
-				RootCAs:            pool,
-				InsecureSkipVerify: c.cfg.SSLInsecureSkip,
-			}
-		} else if c.cfg.SSLInsecureSkip {
-			connCfg.TLSConfig = &tls.Config{InsecureSkipVerify: true}
-		}
+	auth := c.cfg.Auth
+	if auth == "" {
+		auth = defaultAuth
 	}
 
-	conn, err := connect(ctx, c.cfg.Host, c.cfg.Port, c.cfg.Auth, connCfg)
+	conn, err := connect(ctx, c.cfg.Host, c.cfg.Port, auth, connCfg)
 	if err != nil {
 		return nil, fmt.Errorf("gohive connect: %w", err)
 	}
 	return &sqlConnection{conn: conn}, nil
+}
+
+// tlsConfig returns the TLS configuration to use, nil if TLS isn't configured.
+func (cfg Config) tlsConfig() (*tls.Config, error) {
+	if cfg.TLSConfig != nil {
+		return cfg.TLSConfig, nil
+	}
+	if (cfg.SSLCertFile == "") != (cfg.SSLKeyFile == "") {
+		return nil, fmt.Errorf("failed to configure SSL: both the certificate and the key are needed")
+	}
+	if cfg.SSLCertFile == "" && cfg.SSLCAFile == "" && !cfg.SSLInsecureSkip {
+		return nil, nil
+	}
+
+	tlsConfig := &tls.Config{}
+	if cfg.SSLCertFile != "" {
+		var err error
+		tlsConfig, err = getTlsConfiguration(cfg.SSLCertFile, cfg.SSLKeyFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to configure SSL: %w", err)
+		}
+	}
+	if cfg.SSLCAFile != "" {
+		caPEM, err := os.ReadFile(cfg.SSLCAFile)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ca path: %s (%w)", cfg.SSLCAFile, err)
+		}
+		tlsConfig.RootCAs = x509.NewCertPool()
+		if !tlsConfig.RootCAs.AppendCertsFromPEM(caPEM) {
+			return nil, fmt.Errorf("invalid certification %q", cfg.SSLCAFile)
+		}
+	}
+	tlsConfig.InsecureSkipVerify = cfg.SSLInsecureSkip
+	return tlsConfig, nil
 }
 
 // Driver returns a placeholder driver (unused by sql.OpenDB).

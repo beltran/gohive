@@ -37,11 +37,12 @@ GoHive supports the standard `database/sql` interface:
 ```go
 import (
     "database/sql"
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
 // Open a connection
-// Format: hive://username:password@host:port/database
+// Format: hive://username:password@host:port/database?auth=NONE
+// auth is NONE if it's not set
 db, err := sql.Open("hive", "hive://username:password@hs2.example.com:10000/default")
 if err != nil {
     log.Fatal(err)
@@ -71,7 +72,7 @@ for rows.Next() {
 ``` go
 import (
     "database/sql"
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
 db, err := sql.Open("hive", "hive://hs2.example.com:10000/default?auth=KERBEROS&service=hive")
@@ -89,7 +90,7 @@ This implies setting in hive-site.xml:
 ``` go
 import (
     "database/sql"
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
 db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/default?auth=NONE")
@@ -106,7 +107,7 @@ This implies setting in hive-site.xml:
 ``` go
 import (
     "database/sql"
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
 db, err := sql.Open("hive", "hive://@hs2.example.com:10000/default?auth=NOSASL")
@@ -124,10 +125,10 @@ Binary transport mode is supported for auth mechanisms PLAIN, KERBEROS and NOSAS
 ``` go
 import (
     "database/sql"
-    _ "github.com/beltran/gohive"
+    _ "github.com/beltran/gohive/v2"
 )
 
-db, err := sql.Open("hive", "hive://@hs2.example.com:10000/default?auth=NOSASL&service=hive&transport=http&httpPath=cliservice")
+db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10001/default?auth=NONE&transport=http&httpPath=cliservice")
 if err != nil {
     log.Fatal(err)
 }

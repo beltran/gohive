@@ -4,13 +4,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
-	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
 	"os/user"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +27,10 @@ import (
 const defaultFetchSize int64 = 1000
 const zookeeperDefaultNamespace = "hiveserver2"
 const defaultMaxLength = 16384000
+
+// closeSessionTimeout limits how long it can take to close the session when closing
+// a connection, so a server that doesn't reply can't block the caller forever.
+const closeSessionTimeout = 10 * time.Second
 
 // Cursor states
 const (
@@ -53,6 +57,9 @@ type connection struct {
 	client              *hiveserver.TCLIServiceClient
 	configuration       *connectConfiguration
 	transport           thrift.TTransport
+	netConn             net.Conn     // Underlying socket, only in binary mode
+	httpClient          *http.Client // Only in http mode
+	closed              bool
 	mu                  sync.Mutex // Mutex to protect connection operations
 	clientMu            sync.Mutex // Mutex to protect client operations
 }
@@ -109,6 +116,23 @@ type hiveError struct {
 	ErrorCode int
 }
 
+// newStatusError returns the error for a response with an unsuccessful status
+func newStatusError(prefix string, status *hiveserver.TStatus) error {
+	status = safeStatus(status)
+	return newHiveError(prefix, status.StatusCode.String(), status.GetErrorMessage(), status.GetSqlState(), status.GetErrorCode())
+}
+
+func newHiveError(prefix, state, message, sqlState string, errorCode int32) error {
+	if message == "" {
+		message = "the server didn't send an error message"
+	}
+	return hiveError{
+		error:     errors.Errorf("%s: %s (%s, SQL state: %q, error code: %d)", prefix, message, state, sqlState, errorCode),
+		Message:   message,
+		ErrorCode: int(errorCode),
+	}
+}
+
 // connect to hive server
 func connect(ctx context.Context, host string, port int, auth string,
 	configuration *connectConfiguration) (conn *connection, err error) {
@@ -149,62 +173,139 @@ func parseHiveServer2Info(hsInfos []string) []map[string]string {
 	return results[0:actualCount]
 }
 
-func dial(ctx context.Context, addr string, dialFn dialContextFunc, timeout time.Duration) (net.Conn, error) {
-	dctx := ctx
-	if timeout > 0 {
+// dial opens a TCP connection, honoring the custom dial function if there is one
+func (c *connectConfiguration) dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	if c.ConnectTimeout > 0 {
 		var cancel context.CancelFunc
-		dctx, cancel = context.WithTimeout(ctx, timeout)
+		ctx, cancel = context.WithTimeout(ctx, c.ConnectTimeout)
 		defer cancel()
 	}
-	return dialFn(dctx, "tcp", addr)
+	if c.DialContext != nil {
+		return c.DialContext(ctx, network, addr)
+	}
+	return (&net.Dialer{}).DialContext(ctx, network, addr)
+}
+
+// dialBinary opens the socket for the binary mode, including the TLS handshake if TLS is used.
+// In http mode this is all done by the http client.
+func dialBinary(ctx context.Context, host string, port int, configuration *connectConfiguration) (net.Conn, error) {
+	if configuration.ConnectTimeout > 0 {
+		// The timeout is for the dial and the handshake as a whole
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, configuration.ConnectTimeout)
+		defer cancel()
+	}
+	netConn, err := configuration.dial(ctx, "tcp", joinHostPort(host, port))
+	if err != nil || configuration.TLSConfig == nil {
+		return netConn, err
+	}
+
+	tlsConfig := configuration.TLSConfig
+	if tlsConfig.ServerName == "" {
+		tlsConfig = tlsConfig.Clone()
+		tlsConfig.ServerName = host
+	}
+	tlsConn := tls.Client(netConn, tlsConfig)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		netConn.Close()
+		return nil, err
+	}
+	return tlsConn, nil
+}
+
+func joinHostPort(host string, port int) string {
+	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// newBinaryTransport returns an open transport for the binary mode, it uses netConn to communicate
+func newBinaryTransport(netConn net.Conn, host string, auth string, configuration *connectConfiguration) (thrift.TTransport, error) {
+	socket := thrift.NewTSocketFromConnConf(netConn, &thrift.TConfiguration{
+		ConnectTimeout: configuration.ConnectTimeout,
+		SocketTimeout:  configuration.SocketTimeout,
+	})
+
+	var mechanism string
+	var saslConfiguration map[string]string
+	switch auth {
+	case "NOSASL":
+		return thrift.NewTBufferedTransport(socket, 4096), nil
+	case "NONE", "LDAP", "CUSTOM":
+		mechanism = "PLAIN"
+		saslConfiguration = map[string]string{"username": configuration.Username, "password": configuration.Password}
+	case "KERBEROS":
+		mechanism = "GSSAPI"
+		saslConfiguration = map[string]string{"service": configuration.Service}
+	case "DIGEST-MD5":
+		mechanism = "DIGEST-MD5"
+		saslConfiguration = map[string]string{"username": configuration.Username, "password": configuration.Password, "service": configuration.Service}
+	default:
+		return nil, errors.Errorf("unrecognized auth %q for the binary transport mode", auth)
+	}
+
+	transport, err := NewTSaslTransport(socket, host, mechanism, saslConfiguration, configuration.MaxSize)
+	if err != nil {
+		return nil, err
+	}
+	if err := transport.Open(); err != nil {
+		return nil, err
+	}
+	return transport, nil
+}
+
+// newHTTPTransport returns a transport for the http mode and the http client it uses
+func newHTTPTransport(host string, port int, auth string, configuration *connectConfiguration) (thrift.TTransport, *http.Client, error) {
+	var credentials, authorization string
+	switch auth {
+	case "NONE":
+		credentials = url.UserPassword(configuration.Username, configuration.Password).String() + "@"
+	case "KERBEROS":
+		mechanism, err := gosasl.NewGSSAPIMechanism(configuration.Service)
+		if err != nil {
+			return nil, nil, err
+		}
+		token, err := gosasl.NewSaslClient(host, mechanism).Start()
+		if err != nil {
+			return nil, nil, err
+		}
+		if len(token) == 0 {
+			return nil, nil, errors.New("Gssapi init context returned an empty token. Probably the service is empty in the configuration")
+		}
+		authorization = "Negotiate " + base64.StdEncoding.EncodeToString(token)
+	default:
+		return nil, nil, errors.Errorf("unrecognized auth %q for the http transport mode", auth)
+	}
+
+	httpClient, protocol, err := getHTTPClient(configuration)
+	if err != nil {
+		return nil, nil, err
+	}
+	httpClient.Jar, err = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		return nil, nil, err
+	}
+
+	address := protocol + "://" + credentials + joinHostPort(host, port) + "/" + configuration.HTTPPath
+	transport, err := thrift.NewTHttpClientWithOptions(address, thrift.THttpClientOptions{Client: httpClient})
+	if err != nil {
+		return nil, nil, err
+	}
+	if httpTransport, ok := transport.(*thrift.THttpClient); ok && authorization != "" {
+		httpTransport.SetHeader("Authorization", authorization)
+	}
+	return transport, httpClient, nil
 }
 
 func innerConnect(ctx context.Context, host string, port int, auth string,
-	configuration *connectConfiguration) (conn *connection, err error) {
+	configuration *connectConfiguration) (result *connection, err error) {
 
-	var socket thrift.TTransport
-	addr := fmt.Sprintf("%s:%d", host, port)
-	if configuration.DialContext != nil {
-		var netConn net.Conn
-		netConn, err = dial(ctx, addr, configuration.DialContext, configuration.ConnectTimeout)
-		if err != nil {
-			return
-		}
-		if configuration.TLSConfig != nil {
-			socket = thrift.NewTSSLSocketFromConnConf(netConn, &thrift.TConfiguration{
-				ConnectTimeout: configuration.ConnectTimeout,
-				SocketTimeout:  configuration.SocketTimeout,
-				TLSConfig:      configuration.TLSConfig,
-			})
-		} else {
-			socket = thrift.NewTSocketFromConnConf(netConn, &thrift.TConfiguration{
-				ConnectTimeout: configuration.ConnectTimeout,
-				SocketTimeout:  configuration.SocketTimeout,
-			})
-		}
-	} else {
-		if configuration.TLSConfig != nil {
-			socket = thrift.NewTSSLSocketConf(addr, &thrift.TConfiguration{
-				ConnectTimeout: configuration.ConnectTimeout,
-				SocketTimeout:  configuration.SocketTimeout,
-				TLSConfig:      configuration.TLSConfig,
-			})
-		} else {
-			socket = thrift.NewTSocketConf(addr, &thrift.TConfiguration{
-				ConnectTimeout: configuration.ConnectTimeout,
-				SocketTimeout:  configuration.SocketTimeout,
-			})
-		}
-		if err = socket.Open(); err != nil {
-			return
-		}
-	}
-
-	var transport thrift.TTransport
-
+	// The configuration is shared by all the connections of a pool, which can be opened
+	// concurrently, so the defaults have to be filled in a copy.
 	if configuration == nil {
 		configuration = newConnectConfiguration()
 	}
+	configurationCopy := *configuration
+	configuration = &configurationCopy
+
 	if configuration.Username == "" {
 		_user, err := user.Current()
 		if err != nil {
@@ -217,125 +318,69 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		configuration.Password = "x"
 	}
 
-	if configuration.TransportMode == "http" {
-		if auth == "NONE" {
-			httpClient, protocol, err := getHTTPClient(configuration)
-			if err != nil {
-				return nil, err
-			}
-
-			httpClient.Jar, err = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-			if err != nil {
-				return nil, err
-			}
-
-			httpOptions := thrift.THttpClientOptions{Client: httpClient}
-			transport, err = thrift.NewTHttpClientTransportFactoryWithOptions(fmt.Sprintf(protocol+"://%s:%s@%s:%d/"+configuration.HTTPPath, url.QueryEscape(configuration.Username), url.QueryEscape(configuration.Password), host, port), httpOptions).GetTransport(socket)
-			if err != nil {
-				return nil, err
-			}
-		} else if auth == "KERBEROS" {
-			mechanism, err := gosasl.NewGSSAPIMechanism(configuration.Service)
-			if err != nil {
-				return nil, err
-			}
-			saslClient := gosasl.NewSaslClient(host, mechanism)
-			token, err := saslClient.Start()
-			if err != nil {
-				return nil, err
-			}
-			if len(token) == 0 {
-				return nil, errors.New("Gssapi init context returned an empty token. Probably the service is empty in the configuration")
-			}
-
-			httpClient, protocol, err := getHTTPClient(configuration)
-			if err != nil {
-				return nil, err
-			}
-			httpClient.Jar, err = cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
-			if err != nil {
-				return nil, err
-			}
-
-			httpOptions := thrift.THttpClientOptions{
-				Client: httpClient,
-			}
-			transport, err = thrift.NewTHttpClientTransportFactoryWithOptions(fmt.Sprintf(protocol+"://%s:%d/"+configuration.HTTPPath, host, port), httpOptions).GetTransport(socket)
-			httpTransport, ok := transport.(*thrift.THttpClient)
-			if ok {
-				httpTransport.SetHeader("Authorization", "Negotiate "+base64.StdEncoding.EncodeToString(token))
-			}
-			if err != nil {
-				return nil, err
-			}
-		} else {
-			panic("Unrecognized auth")
-		}
-	} else if configuration.TransportMode == "binary" {
-		if auth == "NOSASL" {
-			transport = thrift.NewTBufferedTransport(socket, 4096)
-			if transport == nil {
-				return nil, errors.New("BufferedTransport was nil")
-			}
-		} else if auth == "NONE" || auth == "LDAP" || auth == "CUSTOM" {
-			saslConfiguration := map[string]string{"username": configuration.Username, "password": configuration.Password}
-			transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, configuration.MaxSize)
-			if err != nil {
-				return
-			}
-		} else if auth == "KERBEROS" {
-			saslConfiguration := map[string]string{"service": configuration.Service}
-			transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, configuration.MaxSize)
-			if err != nil {
-				return
-			}
-		} else if auth == "DIGEST-MD5" {
-			saslConfiguration := map[string]string{"username": configuration.Username, "password": configuration.Password, "service": configuration.Service}
-			transport, err = NewTSaslTransport(socket, host, "DIGEST-MD5", saslConfiguration, configuration.MaxSize)
-			if err != nil {
-				return
-			}
-		} else {
-			panic("Unrecognized auth")
-		}
-		if !transport.IsOpen() {
-			if err = transport.Open(); err != nil {
-				return
-			}
-		}
-	} else {
-		panic("Unrecognized transport mode " + configuration.TransportMode)
+	database := configuration.Database
+	if database == "" {
+		database = "default"
+	}
+	conn := &connection{
+		host:                host,
+		port:                port,
+		database:            database,
+		auth:                auth,
+		kerberosServiceName: "",
+		configuration:       configuration,
 	}
 
-	protocolFactory := thrift.NewTBinaryProtocolFactoryDefault()
-	client := hiveserver.NewTCLIServiceClientFactory(transport, protocolFactory)
+	switch configuration.TransportMode {
+	case "binary":
+		conn.netConn, err = dialBinary(ctx, host, port, configuration)
+	case "http":
+		conn.transport, conn.httpClient, err = newHTTPTransport(host, port, auth, configuration)
+	default:
+		err = errors.Errorf("unrecognized transport mode %q", configuration.TransportMode)
+	}
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+
+	stop := conn.abortWhenDone(ctx)
+	defer func() {
+		if !stop() {
+			// The connection was aborted. The server may not be replying, don't wait for it.
+			result, err = nil, ctx.Err()
+			go conn.close()
+		} else if err != nil {
+			conn.close()
+		}
+	}()
+
+	if conn.netConn != nil {
+		conn.transport, err = newBinaryTransport(conn.netConn, host, auth, configuration)
+		if err != nil {
+			return nil, err
+		}
+	}
+	conn.client = hiveserver.NewTCLIServiceClientFactory(conn.transport, thrift.NewTBinaryProtocolFactoryDefault())
 
 	openSession := hiveserver.NewTOpenSessionReq()
 	openSession.ClientProtocol = hiveserver.TProtocolVersion_HIVE_CLI_SERVICE_PROTOCOL_V6
 	openSession.Configuration = configuration.HiveConfiguration
 	openSession.Username = &configuration.Username
 	openSession.Password = &configuration.Password
-	// Context is ignored
-	response, err := client.OpenSession(ctx, openSession)
+	response, err := conn.client.OpenSession(ctx, openSession)
 	if err != nil {
-		return
+		return nil, err
 	}
-
-	database := configuration.Database
-	if database == "" {
-		database = "default"
+	if !success(safeStatus(response.GetStatus())) {
+		return nil, newStatusError("Error opening the session", response.GetStatus())
 	}
-	conn = &connection{
-		host:                host,
-		port:                port,
-		database:            database,
-		auth:                auth,
-		kerberosServiceName: "",
-		sessionHandle:       response.SessionHandle,
-		client:              client,
-		configuration:       configuration,
-		transport:           transport,
+	if response.SessionHandle == nil {
+		return nil, errors.New("Error opening the session: the server didn't return a session")
 	}
+	conn.sessionHandle = response.SessionHandle
 
 	if configuration.Database != "" {
 		cursor := conn.cursor()
@@ -372,13 +417,20 @@ func (d *cookieDedupTransport) RoundTrip(req *http.Request) (*http.Response, err
 	return resp, err
 }
 
+// CloseIdleConnections is what http.Client.CloseIdleConnections looks for in its transport
+func (d *cookieDedupTransport) CloseIdleConnections() {
+	if transport, ok := d.RoundTripper.(interface{ CloseIdleConnections() }); ok {
+		transport.CloseIdleConnections()
+	}
+}
+
 func getHTTPClient(configuration *connectConfiguration) (httpClient *http.Client, protocol string, err error) {
 	if configuration.TLSConfig != nil {
 		httpClient = &http.Client{
 			Timeout: configuration.HttpTimeout,
 			Transport: &http.Transport{
 				TLSClientConfig:   configuration.TLSConfig,
-				DialContext:       configuration.DialContext,
+				DialContext:       configuration.dial,
 				DisableKeepAlives: configuration.DisableKeepAlives,
 			},
 		}
@@ -387,7 +439,7 @@ func getHTTPClient(configuration *connectConfiguration) (httpClient *http.Client
 		httpClient = &http.Client{
 			Timeout: configuration.HttpTimeout,
 			Transport: &http.Transport{
-				DialContext:       configuration.DialContext,
+				DialContext:       configuration.dial,
 				DisableKeepAlives: configuration.DisableKeepAlives,
 			},
 		}
@@ -452,7 +504,10 @@ func (c *cursor) execute(ctx context.Context, query string) {
 		c.Logs <- logs
 	}
 
-	c.state = _ASYNC_ENDED
+	// If there is no result set the state is already finished, there is nothing to fetch
+	if c.state != _FINISHED {
+		c.state = _ASYNC_ENDED
+	}
 }
 
 func (c *cursor) handleDoneContext(ctx context.Context) {
@@ -496,18 +551,55 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 		return
 	}
 	if !success(safeStatus(responseExecute.GetStatus())) {
-		status := safeStatus(responseExecute.GetStatus())
-		c.Err = hiveError{
-			error:     errors.New("Error while executing query: " + status.String()),
-			Message:   status.GetErrorMessage(),
-			ErrorCode: int(status.GetErrorCode()),
-		}
+		c.Err = newStatusError("Error while executing query", responseExecute.GetStatus())
+		return
+	}
+	if responseExecute.OperationHandle == nil {
+		c.Err = errors.New("Error while executing query: the server didn't return an operation")
 		return
 	}
 
 	c.operationHandle = responseExecute.OperationHandle
 	if !responseExecute.OperationHandle.HasResultSet {
 		c.state = _FINISHED
+	}
+}
+
+// waitForCompletion waits until the operation is finished. HiveServer2 doesn't reply to a synchronous
+// request until then, but other servers like Impala reply as soon as the operation is started.
+func (c *cursor) waitForCompletion(ctx context.Context) error {
+	for {
+		statusRequest := hiveserver.NewTGetOperationStatusReq()
+		statusRequest.OperationHandle = c.operationHandle
+		c.conn.clientMu.Lock()
+		response, err := c.conn.client.GetOperationStatus(ctx, statusRequest)
+		c.conn.clientMu.Unlock()
+		if err != nil {
+			return err
+		}
+		if !success(safeStatus(response.GetStatus())) {
+			return newStatusError("Error getting the status of the operation", response.GetStatus())
+		}
+		if response.OperationState == nil {
+			return nil
+		}
+
+		switch *response.OperationState {
+		case hiveserver.TOperationState_INITIALIZED_STATE, hiveserver.TOperationState_PENDING_STATE, hiveserver.TOperationState_RUNNING_STATE:
+		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
+			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
+			return newHiveError("Error while executing query", response.OperationState.String(),
+				response.GetErrorMessage(), response.GetSqlState(), response.GetErrorCode())
+		default:
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			c.cancel()
+			return ctx.Err()
+		case <-time.After(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond):
+		}
 	}
 }
 
@@ -972,6 +1064,7 @@ func (c *cursor) description(ctx context.Context) [][]string {
 	}
 	if c.operationHandle == nil {
 		c.Err = errors.Errorf("Description can only be called after after a Poll or after an async request")
+		return nil
 	}
 
 	metaRequest := hiveserver.NewTGetResultSetMetadataReq()
@@ -983,14 +1076,21 @@ func (c *cursor) description(ctx context.Context) [][]string {
 		c.Err = err
 		return nil
 	}
-	if metaResponse.Status.StatusCode != hiveserver.TStatusCode_SUCCESS_STATUS {
-		c.Err = errors.New(safeStatus(metaResponse.GetStatus()).String())
+	if !success(safeStatus(metaResponse.GetStatus())) {
+		c.Err = newStatusError("Error getting the columns", metaResponse.GetStatus())
+		return nil
+	}
+	if metaResponse.Schema == nil {
+		c.Err = errors.New("Error getting the columns: the server didn't return a schema")
 		return nil
 	}
 	m := make([][]string, len(metaResponse.Schema.Columns))
 	for i, column := range metaResponse.Schema.Columns {
+		m[i] = []string{column.ColumnName, ""}
 		for _, typeDesc := range column.TypeDesc.Types {
-			m[i] = []string{column.ColumnName, typeDesc.PrimitiveEntry.Type.String()}
+			if typeDesc.PrimitiveEntry != nil {
+				m[i][1] = typeDesc.PrimitiveEntry.Type.String()
+			}
 		}
 	}
 	c.descriptionData = m
@@ -1004,8 +1104,8 @@ func (c *cursor) hasMore(ctx context.Context) bool {
 		c.Err = c.pollUntilData(ctx, 1)
 		return c.state != _FINISHED || c.totalRows != c.columnIndex
 	}
-	// *c.response.HasMoreRows is always false
-	// so it can be checked and another roundtrip has to be done if extra data has been added
+	// *c.response.HasMoreRows is always false in Hive, even if there are more rows,
+	// so another roundtrip has to be done to know if all of them have been fetched
 	if c.totalRows == c.columnIndex && c.state != _FINISHED {
 		c.Err = c.pollUntilData(ctx, 1)
 	}
@@ -1045,8 +1145,8 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 			}
 			c.response = responseFetch
 
-			if safeStatus(responseFetch.GetStatus()).StatusCode != hiveserver.TStatusCode_SUCCESS_STATUS {
-				rowsAvailable <- errors.New(safeStatus(responseFetch.GetStatus()).String())
+			if !success(safeStatus(responseFetch.GetStatus())) {
+				rowsAvailable <- newStatusError("Error fetching the results", responseFetch.GetStatus())
 				return
 			}
 			err = c.parseResults(responseFetch)
@@ -1055,10 +1155,11 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 				return
 			}
 
-			if len(c.queue) > 0 {
+			if c.totalRows > 0 || c.state == _FINISHED {
 				rowsAvailable <- nil
 				return
 			}
+			// There are no rows yet but the server says there will be
 			time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
 		}
 	}()
@@ -1100,7 +1201,7 @@ func (c *cursor) cancel() {
 		return
 	}
 	if !success(safeStatus(responseCancel.GetStatus())) {
-		c.Err = errors.New("Error closing the operation: " + safeStatus(responseCancel.GetStatus()).String())
+		c.Err = newStatusError("Error cancelling the operation", responseCancel.GetStatus())
 	}
 }
 
@@ -1130,8 +1231,7 @@ func (c *cursor) resetState(ctx context.Context) error {
 			return err
 		}
 		if !success(safeStatus(responseClose.GetStatus())) {
-			err := errors.New("Error closing the operation: " + safeStatus(responseClose.GetStatus()).String())
-			return err
+			return newStatusError("Error closing the operation", responseClose.GetStatus())
 		}
 		return nil
 	}
@@ -1139,11 +1239,14 @@ func (c *cursor) resetState(ctx context.Context) error {
 }
 
 func (c *cursor) parseResults(response *hiveserver.TFetchResultsResp) (err error) {
+	if response.Results == nil {
+		return errors.New("Error fetching the results: the server didn't return any")
+	}
 	c.queue = response.Results.GetColumns()
 	c.columnIndex = 0
 	c.totalRows, err = getTotalRows(c.queue)
 	c.newData = c.totalRows > 0
-	if !c.newData {
+	if !c.newData && !response.GetHasMoreRows() {
 		c.state = _FINISHED
 	}
 	return
@@ -1199,13 +1302,68 @@ func (c *connection) cursor() *cursor {
 	}
 }
 
-// close closes a session
+// abortWhenDone closes the socket if the context is done before stop is called. Thrift ignores the
+// context when it's using a socket so this is the only way of interrupting it. In http mode the
+// requests already honor the context. Same as in context.AfterFunc, stop returns false if it was
+// too late to stop it.
+func (c *connection) abortWhenDone(ctx context.Context) (stop func() bool) {
+	return context.AfterFunc(ctx, func() {
+		if tlsConn, ok := c.netConn.(*tls.Conn); ok {
+			// Closing the TLS connection would try to notify the server
+			tlsConn.NetConn().Close()
+		} else if c.netConn != nil {
+			c.netConn.Close()
+		}
+	})
+}
+
+// close closes the session and releases the resources of the connection
 func (c *connection) close() error {
+	return c.closeWithTimeout(closeSessionTimeout)
+}
+
+func (c *connection) closeWithTimeout(timeout time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed {
+		return nil
+	}
+	c.closed = true
 
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	stop := c.abortWhenDone(ctx)
+	defer stop()
+
+	var sessionErr, transportErr error
+	if c.sessionHandle != nil {
+		sessionErr = c.closeSession(ctx)
+	}
 	if c.transport != nil {
-		return c.transport.Close()
+		transportErr = c.transport.Close()
+	} else if c.netConn != nil {
+		transportErr = c.netConn.Close()
+	}
+	if c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+	if sessionErr != nil {
+		return sessionErr
+	}
+	return transportErr
+}
+
+func (c *connection) closeSession(ctx context.Context) error {
+	closeRequest := hiveserver.NewTCloseSessionReq()
+	closeRequest.SessionHandle = c.sessionHandle
+	c.clientMu.Lock()
+	defer c.clientMu.Unlock()
+	response, err := c.client.CloseSession(ctx, closeRequest)
+	if err != nil {
+		return err
+	}
+	if !success(safeStatus(response.GetStatus())) {
+		return newStatusError("Error closing the session", response.GetStatus())
 	}
 	return nil
 }

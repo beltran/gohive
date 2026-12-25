@@ -1,0 +1,565 @@
+package gohive
+
+import (
+	"context"
+	"crypto/tls"
+	"database/sql"
+	"errors"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/apache/thrift/lib/go/thrift"
+	"github.com/beltran/gohive/v2/hiveserver"
+)
+
+func openDB(t *testing.T, dsn string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("hive", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	db.SetMaxOpenConns(1)
+	return db
+}
+
+func noResultSet(statement string, resp *hiveserver.TExecuteStatementResp) {
+	resp.OperationHandle.HasResultSet = false
+}
+
+// --- Resources that weren't released ---
+
+func TestCloseReleasesSessionAndSockets(t *testing.T) {
+	for _, mode := range []string{"binary", "http"} {
+		t.Run(mode, func(t *testing.T) {
+			hive := &fakeHive{}
+			var listener *trackingListener
+			var dsn string
+			if mode == "http" {
+				listener = hive.serveHTTP(t, nil)
+				dsn = httpDSN(listener)
+			} else {
+				listener = hive.serveBinary(t, "127.0.0.1:0")
+				dsn = binaryDSN(listener)
+			}
+			db := openDB(t, dsn)
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			if accepted, _ := listener.counts(); accepted != 1 {
+				t.Errorf("one connection should use 1 socket, it used %d", accepted)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() {
+				if hive.closedSessions != 1 {
+					t.Errorf("expected the session to be closed once, got %d", hive.closedSessions)
+				}
+			})
+			eventually(t, "all the sockets to be closed", func() bool {
+				_, open := listener.counts()
+				return open == 0
+			})
+		})
+	}
+}
+
+func TestFailedConnectReleasesSessionAndSocket(t *testing.T) {
+	hive := &fakeHive{onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
+		resp.Status = errorStatus("Database does not exist: default")
+		resp.OperationHandle = nil
+	}}
+	listener := hive.serveBinary(t, "127.0.0.1:0")
+	err := openDB(t, binaryDSN(listener)).Ping()
+	if err == nil || !strings.Contains(err.Error(), "Database does not exist") {
+		t.Fatalf("expected the error for the database, got: %v", err)
+	}
+	eventually(t, "the socket to be closed", func() bool {
+		_, open := listener.counts()
+		return open == 0
+	})
+	hive.read(func() {
+		if hive.closedSessions != 1 {
+			t.Errorf("expected the session to be closed once, got %d", hive.closedSessions)
+		}
+	})
+}
+
+func TestExecClosesOperation(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	for i := 0; i < 5; i++ {
+		if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hive.read(func() {
+		if hive.openOperations != 0 {
+			t.Errorf("%d operations were left open in the server", hive.openOperations)
+		}
+	})
+}
+
+// Impala runs the statement in the background even if RunAsync is false, closing
+// the operation before it's finished would cancel it.
+func TestExecWaitsForOperationToFinish(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet}
+	openWhilePolling := true
+	hive.onStatus = func(call int) *hiveserver.TGetOperationStatusResp {
+		openWhilePolling = openWhilePolling && hive.openOperations == 1
+		if call < 3 {
+			return operationInState(hiveserver.TOperationState_RUNNING_STATE)
+		}
+		return operationInState(hiveserver.TOperationState_FINISHED_STATE)
+	}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	hive.read(func() {
+		if hive.statusCalls != 3 || !openWhilePolling {
+			t.Errorf("the operation should be closed after finishing, calls=%d open=%v", hive.statusCalls, openWhilePolling)
+		}
+	})
+}
+
+func TestExecReportsBackgroundFailure(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet, onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+		resp := operationInState(hiveserver.TOperationState_ERROR_STATE)
+		message := "disk quota exceeded"
+		resp.ErrorMessage = &message
+		return resp
+	}}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	_, err := db.Exec("INSERT INTO t VALUES (1)")
+	if err == nil || !strings.Contains(err.Error(), "disk quota exceeded") {
+		t.Fatalf("expected the error of the operation, got: %v", err)
+	}
+	hive.read(func() {
+		if hive.openOperations != 0 {
+			t.Errorf("%d operations were left open in the server", hive.openOperations)
+		}
+	})
+}
+
+// --- Panics ---
+
+func TestInvalidConfigurationReturnsError(t *testing.T) {
+	hive := &fakeHive{}
+	port := strconv.Itoa(hive.serveBinary(t, "127.0.0.1:0").port())
+	for name, params := range map[string]string{
+		"auth":      "auth=WRONG",
+		"http auth": "auth=NOSASL&transport=http",
+		"transport": "auth=NONE&transport=wrong",
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := openDB(t, "hive://127.0.0.1:"+port+"/default?"+params).Ping(); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+	t.Run("metastore auth", func(t *testing.T) {
+		p, _ := strconv.Atoi(port)
+		if _, err := ConnectToMetastore("127.0.0.1", p, "WRONG", NewMetastoreConnectConfiguration()); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+	t.Run("metastore transport", func(t *testing.T) {
+		p, _ := strconv.Atoi(port)
+		configuration := NewMetastoreConnectConfiguration()
+		configuration.TransportMode = "wrong"
+		if _, err := ConnectToMetastore("127.0.0.1", p, "NONE", configuration); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+}
+
+// The DSN in the quickstart of the README doesn't have auth.
+func TestAuthDefaultsToNone(t *testing.T) {
+	listener := (&fakeHive{}).serveHTTP(t, nil)
+	if err := openDB(t, strings.Replace(httpDSN(listener), "auth=NONE&", "", 1)).Ping(); err != nil {
+		t.Errorf("DSN: %v", err)
+	}
+	db := OpenDB(Config{Host: "127.0.0.1", Port: listener.port(), Database: "default", TransportMode: "http"})
+	defer db.Close()
+	if err := db.Ping(); err != nil {
+		t.Errorf("Config: %v", err)
+	}
+}
+
+func TestRejectedSessionReturnsError(t *testing.T) {
+	hive := &fakeHive{onOpenSession: func(resp *hiveserver.TOpenSessionResp) {
+		resp.Status = errorStatus("Connection limit per user reached")
+		resp.SessionHandle = nil
+	}}
+	err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Ping()
+	if err == nil || !strings.Contains(err.Error(), "Connection limit per user reached") {
+		t.Fatalf("expected the error sent by the server, got: %v", err)
+	}
+}
+
+// See https://github.com/beltran/gohive/issues/219
+func TestFetchWithoutResults(t *testing.T) {
+	hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+		return &hiveserver.TFetchResultsResp{Status: okStatus()}
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Error("there shouldn't be any rows")
+	}
+	if rows.Err() == nil {
+		t.Error("a response without results should be reported as an error")
+	}
+}
+
+func TestMetadataWithoutSchema(t *testing.T) {
+	hive := &fakeHive{onMetadata: func() *hiveserver.TGetResultSetMetadataResp {
+		return &hiveserver.TGetResultSetMetadataResp{Status: okStatus()}
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() || rows.Err() == nil {
+		t.Error("a response without schema should be reported as an error")
+	}
+}
+
+// --- Errors and rows that were lost ---
+
+func TestErrorIncludesServerMessage(t *testing.T) {
+	hive := &fakeHive{onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
+		if statement != "SELECT * FROM missing" {
+			return
+		}
+		sqlState, code := "42S02", int32(10001)
+		resp.Status = errorStatus("Table not found 'missing'")
+		resp.Status.SqlState, resp.Status.ErrorCode = &sqlState, &code
+		resp.OperationHandle = nil
+	}}
+	_, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT * FROM missing")
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	for _, expected := range []string{"Table not found 'missing'", "42S02", "10001"} {
+		if !strings.Contains(err.Error(), expected) {
+			t.Errorf("%q is missing in the error: %v", expected, err)
+		}
+	}
+}
+
+func TestFetchErrorIsNotRetried(t *testing.T) {
+	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+		switch call {
+		case 1:
+			return intRows(false, 1)
+		case 2:
+			return &hiveserver.TFetchResultsResp{Status: errorStatus("lost a block")}
+		case 3:
+			return intRows(false, 3)
+		}
+		return intRows(false)
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []int
+	for rows.Next() {
+		var id int
+		if err := rows.Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, id)
+	}
+	if rows.Err() == nil || !strings.Contains(rows.Err().Error(), "lost a block") {
+		t.Errorf("rows %v were returned without the error, got: %v", got, rows.Err())
+	}
+}
+
+func TestMetadataErrorIsReported(t *testing.T) {
+	hive := &fakeHive{onMetadata: func() *hiveserver.TGetResultSetMetadataResp {
+		return &hiveserver.TGetResultSetMetadataResp{Status: errorStatus("invalid operation handle")}
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if rows.Next() {
+		t.Error("there shouldn't be any rows")
+	}
+	if rows.Err() == nil || !strings.Contains(rows.Err().Error(), "invalid operation handle") {
+		t.Errorf("expected the error sent by the server, got: %v", rows.Err())
+	}
+}
+
+func TestEmptyBatchIsNotTheEnd(t *testing.T) {
+	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+		switch call {
+		case 1:
+			return intRows(true)
+		case 2:
+			return intRows(true, 1, 2)
+		case 3:
+			return intRows(true)
+		case 4:
+			return intRows(true, 3)
+		}
+		return intRows(false)
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if rows.Err() != nil || count != 3 {
+		t.Errorf("expected 3 rows, got %d, error: %v", count, rows.Err())
+	}
+}
+
+func TestQueryWithoutResultSet(t *testing.T) {
+	hive := &fakeHive{
+		onExecute: noResultSet,
+		onFetch: func(int) *hiveserver.TFetchResultsResp {
+			return &hiveserver.TFetchResultsResp{Status: errorStatus("The query did not generate a result set!")}
+		},
+		onMetadata: func() *hiveserver.TGetResultSetMetadataResp {
+			return &hiveserver.TGetResultSetMetadataResp{Status: errorStatus("The query did not generate a result set!")}
+		},
+	}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("CREATE TABLE t (id INT)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil || len(columns) != 0 {
+		t.Errorf("expected no columns, got %v, error: %v", columns, err)
+	}
+	if rows.Next() || rows.Err() != nil {
+		t.Errorf("expected no rows and no error, got: %v", rows.Err())
+	}
+}
+
+// --- Connecting ---
+
+func TestConnectHonorsContext(t *testing.T) {
+	// This server accepts the connection but never replies.
+	listener := newTrackingListener(t, "127.0.0.1:0")
+	go func() {
+		var conns []net.Conn // They would be closed if they were garbage collected
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				for _, conn := range conns {
+					conn.Close()
+				}
+				return
+			}
+			conns = append(conns, conn)
+		}
+	}()
+	address := "127.0.0.1:" + strconv.Itoa(listener.port())
+	for name, dsn := range map[string]string{
+		"nosasl": "hive://" + address + "/default?auth=NOSASL",
+		"sasl":   "hive://" + address + "/default?auth=NONE",
+		"http":   "hive://" + address + "/default?auth=NONE&transport=http",
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := openDB(t, dsn)
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			within(t, 3*time.Second, func() {
+				if err := db.PingContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("expected the deadline to be exceeded, got: %v", err)
+				}
+			})
+		})
+	}
+}
+
+// The context passed to connect belongs to the first query, the connection goes
+// back to the pool and has to work after that context is done.
+func TestConnectionOutlivesConnectContext(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet}
+	listener := hive.serveBinary(t, "127.0.0.1:0")
+	db := openDB(t, binaryDSN(listener))
+	ctx, cancel := context.WithCancel(context.Background())
+	if err := db.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cancel()
+	if _, err := db.Exec("USE other"); err != nil {
+		t.Fatal(err)
+	}
+	if accepted, _ := listener.counts(); accepted != 1 {
+		t.Errorf("the connection wasn't reused, %d were opened", accepted)
+	}
+}
+
+func TestCloseDoesNotBlockIfServerHangs(t *testing.T) {
+	client, server := net.Pipe()
+	defer server.Close()
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			if _, err := server.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	configuration := newConnectConfiguration()
+	transport, err := newBinaryTransport(client, "localhost", "NOSASL", configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := &connection{
+		configuration: configuration,
+		sessionHandle: &hiveserver.TSessionHandle{SessionId: fakeIdentifier()},
+		client:        hiveserver.NewTCLIServiceClientFactory(transport, thrift.NewTBinaryProtocolFactoryDefault()),
+		transport:     transport,
+		netConn:       client,
+	}
+	within(t, 3*time.Second, func() { conn.closeWithTimeout(100 * time.Millisecond) })
+}
+
+func TestConcurrentConnectsDoNotRace(t *testing.T) {
+	hive := &fakeHive{}
+	listener := hive.serveBinary(t, "127.0.0.1:0")
+	// There are no credentials so the default ones have to be filled in.
+	db, err := sql.Open("hive", "hive://127.0.0.1:"+strconv.Itoa(listener.port())+"/default?auth=NOSASL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer conn.Close()
+			time.Sleep(20 * time.Millisecond)
+		}()
+	}
+	wg.Wait()
+}
+
+func TestHTTPPathAndCredentials(t *testing.T) {
+	const username, password = "a user", "p+ss w@rd/%"
+	hive := &fakeHive{}
+	var mu sync.Mutex
+	var path, gotUsername, gotPassword string
+	listener := hive.serveHTTP(t, func(r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		path = r.URL.Path
+		gotUsername, gotPassword, _ = r.BasicAuth()
+	})
+	check := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		if err := db.Ping(); err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if path != "/gateway/hive one" {
+			t.Errorf("wrong path: %q", path)
+		}
+		if gotUsername != username || gotPassword != password {
+			t.Errorf("wrong credentials: %q %q", gotUsername, gotPassword)
+		}
+	}
+	t.Run("dsn", func(t *testing.T) {
+		check(t, openDB(t, "hive://a%20user:p+ss%20w%40rd%2F%25@127.0.0.1:"+strconv.Itoa(listener.port())+
+			"/default?auth=NONE&transport=http&httpPath=gateway%2Fhive%2520one"))
+	})
+	t.Run("config", func(t *testing.T) {
+		db := OpenDB(Config{Host: "127.0.0.1", Port: listener.port(), Auth: "NONE", Username: username, Password: password,
+			Database: "default", TransportMode: "http", HTTPPath: "gateway/hive%20one"})
+		defer db.Close()
+		check(t, db)
+	})
+	hive.read(func() {
+		for _, conf := range hive.sessionConfs {
+			if _, ok := conf["httpPath"]; ok {
+				t.Error("httpPath shouldn't be sent to Hive as a property")
+			}
+		}
+	})
+}
+
+func TestIPv6Host(t *testing.T) {
+	listener := (&fakeHive{}).serveBinary(t, "[::1]:0")
+	if err := openDB(t, "hive://[::1]:"+strconv.Itoa(listener.port())+"/default?auth=NOSASL").Ping(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// --- TLS ---
+
+func TestTLSConfiguration(t *testing.T) {
+	dir := t.TempDir()
+	certPEM, keyPEM := generateSelfSignedCert(t)
+	certFile, keyFile := filepath.Join(dir, "cert.pem"), filepath.Join(dir, "key.pem")
+	for file, content := range map[string][]byte{certFile: certPEM, keyFile: keyPEM} {
+		if err := os.WriteFile(file, content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("certificate and CA", func(t *testing.T) {
+		config, err := Config{SSLCertFile: certFile, SSLKeyFile: keyFile, SSLCAFile: certFile}.tlsConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(config.Certificates) != 1 || config.RootCAs == nil || config.InsecureSkipVerify {
+			t.Errorf("the certificate and the CA should be used: %+v", config)
+		}
+	})
+	t.Run("only one of certificate and key", func(t *testing.T) {
+		if _, err := (Config{SSLCertFile: certFile}).tlsConfig(); err == nil {
+			t.Error("expected an error with the certificate only")
+		}
+		if _, err := (Config{SSLKeyFile: keyFile}).tlsConfig(); err == nil {
+			t.Error("expected an error with the key only")
+		}
+		if _, err := (&Driver{}).OpenConnector("hive://host/default?sslcert=" + certFile); err == nil {
+			t.Error("expected an error with the certificate only in the DSN")
+		}
+	})
+	t.Run("own config", func(t *testing.T) {
+		own := &tls.Config{}
+		if config, err := (Config{TLSConfig: own, SSLCertFile: certFile}).tlsConfig(); err != nil || config != own {
+			t.Errorf("TLSConfig should have preference, got %v, error: %v", config, err)
+		}
+	})
+	t.Run("no TLS", func(t *testing.T) {
+		if config, err := (Config{}).tlsConfig(); err != nil || config != nil {
+			t.Errorf("TLS shouldn't be used, got %v, error: %v", config, err)
+		}
+	})
+}

@@ -7,6 +7,9 @@ import (
 	"strings"
 )
 
+// defaultAuth is the default of hive.server2.authentication in Hive
+const defaultAuth = "NONE"
+
 // DSN represents a parsed Data Source Name
 type DSN struct {
 	Username          string
@@ -21,6 +24,7 @@ type DSN struct {
 	SSLKeyFile        string
 	SSLInsecureSkip   bool
 	HiveConfiguration map[string]string
+	HTTPPath          string
 }
 
 // ParseDSN parses a DSN string into a DSN struct
@@ -39,6 +43,7 @@ func ParseDSN(dsn string) (*DSN, error) {
 	// Create a new DSN struct
 	parsedDSN := &DSN{
 		Database:          strings.TrimPrefix(u.Path, "/"),
+		Auth:              defaultAuth,
 		TransportMode:     "binary", // Default transport mode
 		Service:           "hive",   // Default service
 		HiveConfiguration: make(map[string]string),
@@ -75,6 +80,9 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if service := query.Get("service"); service != "" {
 		parsedDSN.Service = service
 	}
+	if httpPath := query.Get("httpPath"); httpPath != "" {
+		parsedDSN.HTTPPath = httpPath
+	}
 	if sslCert := query.Get("sslcert"); sslCert != "" {
 		parsedDSN.SSLCertFile = sslCert
 	}
@@ -89,7 +97,7 @@ func ParseDSN(dsn string) (*DSN, error) {
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
-			key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" {
+			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" {
 			continue
 		}
 		if len(values) > 0 {
