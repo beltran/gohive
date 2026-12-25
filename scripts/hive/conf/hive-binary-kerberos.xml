@@ -1,0 +1,4 @@
+<property>
+  <name>hive.metastore.uris</name>
+  <value>thrift://hm.example.com:9083</value>
+</property>

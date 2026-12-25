@@ -1,0 +1,86 @@
+<property>
+  <name>hadoop.tmp.dir</name>
+  <value>file:///hive/tmp/hadoop-tmp</value>
+</property>
+<property>
+  <name>hive.in.test</name>
+  <value>true</value>
+</property>
+<property>
+  <name>hive.execution.engine</name>
+  <value>mr</value>
+</property>
+<property>
+  <name>mapreduce.framework.name</name>
+  <value>local</value>
+</property>
+<property>
+  <name>hive.exec.scratchdir</name>
+  <value>file:///tmp</value>
+</property>
+<property>
+  <name>hive.exec.local.scratchdir</name>
+  <value>/hive/tmp/localscratchdir/</value>
+</property>
+<property>
+  <name>hive.scratch.dir.permission</name>
+  <value>777</value>
+</property>
+<property>
+  <name>hive.querylog.location</name>
+  <value>/hive/tmp/</value>
+</property>
+<property>
+  <name>hive.metastore.warehouse.dir</name>
+  <value>file:///tmp</value>
+</property>
+<property>
+  <name>hive.metastore.warehouse.external.dir</name>
+  <value>file:///tmp</value>
+</property>
+<property>
+  <name>hive.metastore.schema.verification</name>
+  <value>false</value>
+</property>
+<property>
+  <name>javax.jdo.option.ConnectionURL</name>
+  <value>jdbc:derby:;databaseName=/hive/tmp/metastore_db;create=true</value>
+</property>
+<property>
+  <name>javax.jdo.option.ConnectionDriverName</name>
+  <value>org.apache.derby.jdbc.EmbeddedDriver</value>
+</property>
+<property>
+  <name>hive.server2.logging.operation.enabled</name>
+  <value>true</value>
+</property>
+<property>
+  <name>hive.stats.column.autogather</name>
+  <value>false</value>
+</property>
+<!--
+  These make the tests faster. With hive.exec.parallel Hive looks every two seconds whether
+  a stage has finished, and an INSERT has five stages, so each one takes ten seconds.
+-->
+<property>
+  <name>hive.exec.parallel</name>
+  <value>false</value>
+</property>
+<property>
+  <name>hive.exec.counters.pull.interval</name>
+  <value>50</value>
+</property>
+<property>
+  <name>hive.server2.sleep.interval.between.start.attempts</name>
+  <value>2s</value>
+</property>
+<!-- Each job reserves this much memory, 100 MB by default -->
+<property>
+  <name>mapreduce.task.io.sort.mb</name>
+  <value>10</value>
+</property>
+<!-- Map joins start another JVM by default, which is slow and needs a lot of memory -->
+<property>
+  <name>hive.exec.submit.local.task.via.child</name>
+  <value>false</value>
+</property>

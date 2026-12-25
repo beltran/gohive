@@ -908,6 +908,12 @@ func TestWithContextSync(t *testing.T) {
 	}
 	connection, cursor, tableName := prepareTable(t, 0, 1000)
 
+	// With this Hive takes at least two seconds, even if the tables are empty
+	cursor.exec(context.Background(), "SET hive.exec.parallel=true")
+	if cursor.Err != nil {
+		t.Fatal(cursor.Err)
+	}
+
 	values := []int{0, 0, 0, 200, 200, 200, 300, 400, 100, 500, 1000}
 
 	for _, value := range values {

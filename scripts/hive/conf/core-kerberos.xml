@@ -1,0 +1,25 @@
+<property>
+  <name>fs.defaultFS</name>
+  <value>file:///tmp</value>
+</property>
+<property>
+  <name>hadoop.security.authentication</name>
+  <value>kerberos</value>
+</property>
+<property>
+  <name>hadoop.security.authorization</name>
+  <value>true</value>
+</property>
+<property>
+  <name>hadoop.proxyuser.hive.groups</name>
+  <value>*</value>
+</property>
+<property>
+  <name>hadoop.proxyuser.hive.hosts</name>
+  <value>*</value>
+</property>
+<!-- There is no YARN here, but the jobs ask for a token and need the name of its renewer -->
+<property>
+  <name>yarn.resourcemanager.principal</name>
+  <value>yarn/_HOST@EXAMPLE.COM</value>
+</property>

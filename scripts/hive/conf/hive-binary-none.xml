@@ -1,0 +1,4 @@
+<property>
+  <name>hive.server2.enable.doAs</name>
+  <value>false</value>
+</property>
