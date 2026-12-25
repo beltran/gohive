@@ -2,13 +2,18 @@ package gohive
 
 import (
 	"context"
+	"crypto/md5"
 	"crypto/tls"
 	"database/sql"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -279,7 +284,7 @@ func TestInvalidConfigurationReturnsError(t *testing.T) {
 	port := strconv.Itoa(hive.serveBinary(t, "127.0.0.1:0").port())
 	for name, params := range map[string]string{
 		"auth":      "auth=WRONG",
-		"http auth": "auth=NOSASL&transport=http",
+		"http auth": "auth=WRONG&transport=http",
 		"transport": "auth=NONE&transport=wrong",
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -299,6 +304,11 @@ func TestInvalidConfigurationReturnsError(t *testing.T) {
 		configuration := NewMetastoreConnectConfiguration()
 		configuration.TransportMode = "wrong"
 		if _, err := ConnectToMetastore("127.0.0.1", p, "NONE", configuration); err == nil {
+			t.Fatal("expected an error")
+		}
+	})
+	t.Run("sasl mechanism", func(t *testing.T) {
+		if _, err := NewTSaslTransport(thrift.NewTMemoryBuffer(), "localhost", "WRONG", nil, defaultMaxLength); err == nil {
 			t.Fatal("expected an error")
 		}
 	})
@@ -370,13 +380,16 @@ func TestErrorIncludesServerMessage(t *testing.T) {
 		sqlState, code := "42S02", int32(10001)
 		resp.Status = errorStatus("Table not found 'missing'")
 		resp.Status.SqlState, resp.Status.ErrorCode = &sqlState, &code
+		resp.Status.InfoMessages = []string{"*org.apache.hive.service.cli.HiveSQLException"}
 		resp.OperationHandle = nil
 	}}
 	_, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT * FROM missing")
 	if err == nil {
 		t.Fatal("expected an error")
 	}
-	for _, expected := range []string{"Table not found 'missing'", "42S02", "10001"} {
+	// The start is the same as always because the text is the only way of telling the errors apart
+	for _, expected := range []string{"Error while executing query: TStatus({StatusCode:ERROR_STATUS InfoMessages:[*org.apache.hive.service.cli.HiveSQLException]",
+		"Table not found 'missing'", "42S02", "10001"} {
 		if !strings.Contains(err.Error(), expected) {
 			t.Errorf("%q is missing in the error: %v", expected, err)
 		}
@@ -455,6 +468,37 @@ func TestEmptyBatchIsNotTheEnd(t *testing.T) {
 	}
 	if rows.Err() != nil || count != 3 {
 		t.Errorf("expected 3 rows, got %d, error: %v", count, rows.Err())
+	}
+}
+
+// The JDBC driver also checks both the reply to the statement and its status.
+func TestResultSetIsKnownWhenTheStatementFinishes(t *testing.T) {
+	hasResultSet := true
+	hive := &fakeHive{
+		onExecute: noResultSet,
+		onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+			status := operationInState(hiveserver.TOperationState_FINISHED_STATE)
+			status.HasResultSet = &hasResultSet
+			return status
+		},
+		onFetch: func(call int) *hiveserver.TFetchResultsResp {
+			if call == 1 {
+				return intRows(false, 1, 2)
+			}
+			return intRows(false)
+		},
+	}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT a FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	if count != 2 || rows.Err() != nil {
+		t.Errorf("expected 2 rows, got %d, error: %v", count, rows.Err())
 	}
 }
 
@@ -595,7 +639,7 @@ func TestHTTPPathAndCredentials(t *testing.T) {
 	hive := &fakeHive{}
 	var mu sync.Mutex
 	var path, gotUsername, gotPassword string
-	listener := hive.serveHTTP(t, func(r *http.Request) {
+	listener := hive.serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
 		path = r.URL.Path
@@ -619,12 +663,19 @@ func TestHTTPPathAndCredentials(t *testing.T) {
 		check(t, openDB(t, "hive://a%20user:p+ss%20w%40rd%2F%25@127.0.0.1:"+strconv.Itoa(listener.port())+
 			"/default?auth=NONE&transport=http&httpPath=gateway%2Fhive%2520one"))
 	})
-	t.Run("config", func(t *testing.T) {
-		db := OpenDB(Config{Host: "127.0.0.1", Port: listener.port(), Auth: "NONE", Username: username, Password: password,
-			Database: "default", TransportMode: "http", HTTPPath: "gateway/hive%20one"})
-		defer db.Close()
-		check(t, db)
+	t.Run("path with a leading slash", func(t *testing.T) {
+		check(t, openDB(t, "hive://a%20user:p+ss%20w%40rd%2F%25@127.0.0.1:"+strconv.Itoa(listener.port())+
+			"/default?auth=NONE&transport=http&httpPath=%2Fgateway%2Fhive%2520one"))
 	})
+	// All of them use basic authentication, except Kerberos
+	for _, auth := range []string{"NONE", "LDAP", "CUSTOM", "NOSASL"} {
+		t.Run("config "+auth, func(t *testing.T) {
+			db := OpenDB(Config{Host: "127.0.0.1", Port: listener.port(), Auth: auth, Username: username, Password: password,
+				Database: "default", TransportMode: "http", HTTPPath: "gateway/hive%20one"})
+			defer db.Close()
+			check(t, db)
+		})
+	}
 	hive.read(func() {
 		for _, conf := range hive.sessionConfs {
 			if _, ok := conf["httpPath"]; ok {
@@ -634,14 +685,86 @@ func TestHTTPPathAndCredentials(t *testing.T) {
 	})
 }
 
+func TestHTTPCookies(t *testing.T) {
+	var mu sync.Mutex
+	var received string
+	listener := (&fakeHive{}).serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		received = strings.Join(r.Header["Cookie"], "|")
+		http.SetCookie(w, &http.Cookie{Name: "hive.server2.auth", Value: "token"})
+	})
+	configuration := newConnectConfiguration()
+	configuration.TransportMode = "http"
+	conn, err := connect(context.Background(), "127.0.0.1", listener.port(), "NONE", configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.close()
+	for i := 0; i < 20; i++ {
+		cursor := conn.cursor()
+		cursor.exec(context.Background(), "SELECT 1")
+		cursor.close(context.Background())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if received != "hive.server2.auth=token" {
+		t.Errorf("the cookie should be sent once, got %q", received)
+	}
+	// If they accumulate each request is slower than the previous one
+	if kept := conn.transport.(*thrift.THttpClient).GetHeader("Cookie"); len(kept) > 100 {
+		t.Errorf("the connection keeps %d bytes of cookies: %.80s...", len(kept), kept)
+	}
+}
+
 func TestIPv6Host(t *testing.T) {
 	listener := (&fakeHive{}).serveBinary(t, "[::1]:0")
 	if err := openDB(t, "hive://[::1]:"+strconv.Itoa(listener.port())+"/default?auth=NOSASL").Ping(); err != nil {
 		t.Fatal(err)
 	}
+	for _, host := range []string{"::1", "[::1]"} {
+		db := OpenDB(Config{Host: host, Port: listener.port(), Auth: "NOSASL"})
+		if err := db.Ping(); err != nil {
+			t.Errorf("%s: %v", host, err)
+		}
+		db.Close()
+	}
 }
 
 // --- TLS ---
+
+// Thrift accepts old versions unless the configuration says otherwise, and there are servers that need them.
+func TestOldTLSVersion(t *testing.T) {
+	certificate, err := tls.X509KeyPair(generateSelfSignedCert(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for transport, auth := range map[string]string{"binary": "NOSASL", "http": "NONE"} {
+		t.Run(transport, func(t *testing.T) {
+			listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS10, MaxVersion: tls.VersionTLS10})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			handshake := make(chan error, 1)
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					handshake <- err
+					return
+				}
+				defer conn.Close()
+				handshake <- conn.(*tls.Conn).Handshake()
+			}()
+			db := OpenDB(Config{Host: "127.0.0.1", Port: listener.Addr().(*net.TCPAddr).Port, Auth: auth, TransportMode: transport, TLSConfig: &tls.Config{InsecureSkipVerify: true}})
+			defer db.Close()
+			db.Ping() // The server only does the handshake
+			if err := <-handshake; err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
 
 func TestTLSConfiguration(t *testing.T) {
 	dir := t.TempDir()
@@ -684,4 +807,131 @@ func TestTLSConfiguration(t *testing.T) {
 			t.Errorf("TLS shouldn't be used, got %v, error: %v", config, err)
 		}
 	})
+}
+
+// --- SASL ---
+
+// serveSASL reads the first messages of each client and calls reply.
+func serveSASL(t *testing.T, reply func(conn net.Conn)) *trackingListener {
+	t.Helper()
+	listener := newTrackingListener(t, "127.0.0.1:0")
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				readSASL(conn)
+				readSASL(conn)
+				reply(conn)
+			}()
+		}
+	}()
+	return listener
+}
+
+func readSASL(conn net.Conn) string {
+	header := make([]byte, 5)
+	if _, err := io.ReadFull(conn, header); err != nil {
+		return ""
+	}
+	body := make([]byte, binary.BigEndian.Uint32(header[1:]))
+	io.ReadFull(conn, body)
+	return string(body)
+}
+
+func writeSASL(conn net.Conn, status byte, body string) {
+	header := binary.BigEndian.AppendUint32([]byte{status}, uint32(len(body)))
+	conn.Write(append(header, body...))
+}
+
+func openSASL(t *testing.T, mechanism string, reply func(conn net.Conn)) error {
+	t.Helper()
+	configuration := map[string]string{"service": "hive", "username": "user", "password": "secret"}
+	socket := thrift.NewTSocketConf(serveSASL(t, reply).Addr().String(), nil)
+	transport, err := NewTSaslTransport(socket, "default", mechanism, configuration, defaultMaxLength)
+	if err != nil {
+		t.Fatal(err)
+	}
+	within(t, 5*time.Second, func() { err = transport.Open() })
+	transport.Close()
+	return err
+}
+
+func TestSaslNegotiation(t *testing.T) {
+	expectError := func(t *testing.T, err error, expected string) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), expected) {
+			t.Errorf("the error should include %q: %v", expected, err)
+		}
+	}
+	t.Run("the server closes the connection", func(t *testing.T) {
+		expectError(t, openSASL(t, "PLAIN", func(conn net.Conn) {}), "EOF")
+	})
+	// It would wait for a message of more than 1 GB
+	t.Run("the server doesn't use SASL", func(t *testing.T) {
+		done := make(chan struct{})
+		defer close(done)
+		expectError(t, openSASL(t, "PLAIN", func(conn net.Conn) {
+			conn.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+			<-done
+		}), "Bad SASL negotiation")
+	})
+	t.Run("the server rejects the client", func(t *testing.T) {
+		expectError(t, openSASL(t, "PLAIN", func(conn net.Conn) { writeSASL(conn, BAD, "wrong password") }), "Bad SASL negotiation status: 3 (wrong password)")
+	})
+	// Hive sends the last challenge together with the end of the negotiation
+	digest := func(t *testing.T, respond func(rspauth string) string) error {
+		return openSASL(t, "DIGEST-MD5", func(conn net.Conn) {
+			writeSASL(conn, OK, `realm="default",nonce="abc",qop="auth",charset=utf-8,algorithm=md5-sess`)
+			writeSASL(conn, COMPLETE, "rspauth="+respond(digestResponse(readSASL(conn))))
+		})
+	}
+	t.Run("DIGEST-MD5", func(t *testing.T) {
+		if err := digest(t, func(rspauth string) string { return rspauth }); err != nil {
+			t.Errorf("the credentials were right: %v", err)
+		}
+	})
+	t.Run("DIGEST-MD5 with a server that doesn't know the password", func(t *testing.T) {
+		expectError(t, digest(t, func(string) string { return "wrong" }), "authenticate failed")
+	})
+}
+
+// The defaults have always been written to the configuration, which can be shared by several goroutines.
+func TestMetastoreFillsCredentials(t *testing.T) {
+	port := serveSASL(t, func(conn net.Conn) { writeSASL(conn, COMPLETE, "") }).port()
+	configuration := NewMetastoreConnectConfiguration()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			client, err := ConnectToMetastore("127.0.0.1", port, "NONE", configuration)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			client.Close()
+		}()
+	}
+	within(t, 5*time.Second, wg.Wait)
+	if configuration.Username == "" || configuration.Password != "x" {
+		t.Errorf("the configuration should have the default credentials: %q %q", configuration.Username, configuration.Password)
+	}
+}
+
+// digestResponse is what the server sends to prove that it also knows the password, see RFC 2831.
+func digestResponse(request string) string {
+	field := func(name string) string {
+		return regexp.MustCompile(`(?:^|,)` + name + `="?([^",]*)`).FindStringSubmatch(request)[1]
+	}
+	hash := func(text string) string {
+		sum := md5.Sum([]byte(text))
+		return string(sum[:])
+	}
+	hexHash := func(text string) string { return hex.EncodeToString([]byte(hash(text))) }
+	a1 := hash("user:default:secret") + ":" + field("nonce") + ":" + field("cnonce")
+	return hexHash(strings.Join([]string{hexHash(a1), field("nonce"), field("nc"), field("cnonce"), field("qop"), hexHash(":" + field("digest-uri"))}, ":"))
 }

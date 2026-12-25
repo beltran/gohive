@@ -273,14 +273,14 @@ func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 }
 
 // serveHTTP serves HTTP mode. inspect, if set, is called with every request.
-func (f *fakeHive) serveHTTP(t *testing.T, inspect func(*http.Request)) *trackingListener {
+func (f *fakeHive) serveHTTP(t *testing.T, inspect http.HandlerFunc) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, "127.0.0.1:0")
 	handler := thrift.NewThriftHandlerFunc(hiveserver.NewTCLIServiceProcessor(f),
 		thrift.NewTBinaryProtocolFactoryConf(nil), thrift.NewTBinaryProtocolFactoryConf(nil))
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if inspect != nil {
-			inspect(r)
+			inspect(w, r)
 		}
 		handler(w, r)
 	}))

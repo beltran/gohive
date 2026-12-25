@@ -172,6 +172,13 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 	if cursor.error() != nil {
 		return nil, cursor.error()
 	}
+	if !cursor.operationHandle.HasResultSet {
+		// The server may not know it until the statement has finished
+		if err := cursor.waitForCompletion(ctx); err != nil {
+			cursor.close(ctx)
+			return nil, err
+		}
+	}
 	return &rows{cursor: cursor, ctx: ctx, descriptionValid: false}, nil
 }
 

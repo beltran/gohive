@@ -2,8 +2,6 @@ package gohive
 
 import (
 	"fmt"
-	"os/user"
-	"strings"
 
 	"github.com/apache/thrift/lib/go/thrift"
 	"github.com/beltran/gohive/v2/hive_metastore"
@@ -55,16 +53,10 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 		saslConfiguration := map[string]string{"service": "hive", "javax.security.sasl.qop": auth, "javax.security.sasl.server.authentication": "true"}
 		transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, defaultMaxLength)
 	case "NONE":
-		username, password := configuration.Username, configuration.Password
-		if password == "" {
-			password = "x"
-		}
-		if username == "" {
-			_user, err := user.Current()
-			if err != nil {
-				return nil, err
-			}
-			username = strings.Replace(_user.Name, " ", "", -1)
+		var username, password string
+		username, password, err = fillCredentials(&configuration.Username, &configuration.Password)
+		if err != nil {
+			return nil, err
 		}
 		saslConfiguration := map[string]string{"username": username, "password": password}
 		transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, defaultMaxLength)
