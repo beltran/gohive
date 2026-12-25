@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/base64"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
-	"net/url"
 	"os/user"
 	"strconv"
 	"strings"
@@ -117,20 +117,19 @@ type hiveError struct {
 }
 
 // newStatusError returns the error for a response with an unsuccessful status
-func newStatusError(prefix string, status *hiveserver.TStatus) error {
+func newStatusError(message string, status *hiveserver.TStatus) error {
 	status = safeStatus(status)
-	return newHiveError(prefix, status.StatusCode.String(), status.GetErrorMessage(), status.GetSqlState(), status.GetErrorCode())
+	return hiveError{
+		error:     errors.New(message + ": " + statusString(status)),
+		Message:   status.GetErrorMessage(),
+		ErrorCode: int(status.GetErrorCode()),
+	}
 }
 
-func newHiveError(prefix, state, message, sqlState string, errorCode int32) error {
-	if message == "" {
-		message = "the server didn't send an error message"
-	}
-	return hiveError{
-		error:     errors.Errorf("%s: %s (%s, SQL state: %q, error code: %d)", prefix, message, state, sqlState, errorCode),
-		Message:   message,
-		ErrorCode: int(errorCode),
-	}
+// statusString is like TStatus.String, but with the values of the optional fields instead of their addresses
+func statusString(status *hiveserver.TStatus) string {
+	return fmt.Sprintf("TStatus({StatusCode:%s InfoMessages:%v SqlState:%s ErrorCode:%d ErrorMessage:%s})",
+		status.StatusCode, status.InfoMessages, status.GetSqlState(), status.GetErrorCode(), status.GetErrorMessage())
 }
 
 // connect to hive server
@@ -200,9 +199,8 @@ func dialBinary(ctx context.Context, host string, port int, configuration *conne
 		return netConn, err
 	}
 
-	tlsConfig := configuration.TLSConfig
+	tlsConfig := tlsConfiguration(configuration)
 	if tlsConfig.ServerName == "" {
-		tlsConfig = tlsConfig.Clone()
 		tlsConfig.ServerName = host
 	}
 	tlsConn := tls.Client(netConn, tlsConfig)
@@ -213,8 +211,19 @@ func dialBinary(ctx context.Context, host string, port int, configuration *conne
 	return tlsConn, nil
 }
 
+// tlsConfiguration returns a copy, the original can be shared by several connections
+func tlsConfiguration(configuration *connectConfiguration) *tls.Config {
+	tlsConfig := configuration.TLSConfig.Clone()
+	if tlsConfig.MinVersion == 0 {
+		// It's also the default in thrift, there are servers that don't support newer versions
+		tlsConfig.MinVersion = tls.VersionTLS10
+	}
+	return tlsConfig
+}
+
+// joinHostPort returns the address of the server. An IPv6 host can be between brackets or not.
 func joinHostPort(host string, port int) string {
-	return net.JoinHostPort(host, strconv.Itoa(port))
+	return net.JoinHostPort(strings.Trim(host, "[]"), strconv.Itoa(port))
 }
 
 // newBinaryTransport returns an open transport for the binary mode, it uses netConn to communicate
@@ -253,16 +262,26 @@ func newBinaryTransport(netConn net.Conn, host string, auth string, configuratio
 }
 
 // newHTTPTransport returns a transport for the http mode and the http client it uses
-func newHTTPTransport(host string, port int, auth string, configuration *connectConfiguration) (thrift.TTransport, *http.Client, error) {
-	var credentials, authorization string
+func newHTTPTransport(ctx context.Context, host string, port int, auth string, configuration *connectConfiguration) (thrift.TTransport, *http.Client, error) {
+	var authorization string
 	switch auth {
-	case "NONE":
-		credentials = url.UserPassword(configuration.Username, configuration.Password).String() + "@"
+	case "NONE", "LDAP", "CUSTOM", "NOSASL":
+		// The credentials can't be in the URL. The http client would copy the headers of each request to add
+		// them, and the cookies that cookieDedupTransport removes from the copy would accumulate in the original.
+		credentials := configuration.Username + ":" + configuration.Password
+		authorization = "Basic " + base64.StdEncoding.EncodeToString([]byte(credentials))
 	case "KERBEROS":
-		mechanism, err := gosasl.NewGSSAPIMechanism(configuration.Service)
+		mechanism, err := newGSSAPIMechanism(configuration.Service)
 		if err != nil {
 			return nil, nil, err
 		}
+		// Kerberos fails too when the server can't be reached, for example if the host is wrong,
+		// but its error doesn't explain the problem
+		netConn, err := dialBinary(ctx, host, port, configuration)
+		if err != nil {
+			return nil, nil, err
+		}
+		netConn.Close()
 		token, err := gosasl.NewSaslClient(host, mechanism).Start()
 		if err != nil {
 			return nil, nil, err
@@ -284,15 +303,41 @@ func newHTTPTransport(host string, port int, auth string, configuration *connect
 		return nil, nil, err
 	}
 
-	address := protocol + "://" + credentials + joinHostPort(host, port) + "/" + configuration.HTTPPath
+	address := protocol + "://" + joinHostPort(host, port) + "/" + strings.TrimPrefix(configuration.HTTPPath, "/")
 	transport, err := thrift.NewTHttpClientWithOptions(address, thrift.THttpClientOptions{Client: httpClient})
 	if err != nil {
 		return nil, nil, err
 	}
-	if httpTransport, ok := transport.(*thrift.THttpClient); ok && authorization != "" {
+	if httpTransport, ok := transport.(*thrift.THttpClient); ok {
 		httpTransport.SetHeader("Authorization", authorization)
 	}
 	return transport, httpClient, nil
+}
+
+// credentialsMu is needed because goroutines that are connecting can share the configuration
+var credentialsMu sync.Mutex
+
+// fillCredentials writes the default username and password to a configuration that doesn't have them.
+// It returns the ones to use.
+func fillCredentials(username, password *string) (string, string, error) {
+	credentialsMu.Lock()
+	defer credentialsMu.Unlock()
+	if *username == "" {
+		_user, err := user.Current()
+		if err != nil {
+			return "", "", errors.WithMessage(err, "Can't determine the username")
+		}
+		*username = strings.Replace(_user.Name, " ", "", -1)
+		if *username == "" {
+			// Name is the full name, it's normal that a user in a container doesn't have it
+			*username = _user.Username
+		}
+	}
+	// password may not matter but can't be empty
+	if *password == "" {
+		*password = "x"
+	}
+	return *username, *password, nil
 }
 
 func innerConnect(ctx context.Context, host string, port int, auth string,
@@ -306,16 +351,8 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	configurationCopy := *configuration
 	configuration = &configurationCopy
 
-	if configuration.Username == "" {
-		_user, err := user.Current()
-		if err != nil {
-			return nil, errors.New("Can't determine the username")
-		}
-		configuration.Username = strings.Replace(_user.Name, " ", "", -1)
-	}
-	// password may not matter but can't be empty
-	if configuration.Password == "" {
-		configuration.Password = "x"
+	if _, _, err = fillCredentials(&configuration.Username, &configuration.Password); err != nil {
+		return nil, err
 	}
 
 	database := configuration.Database
@@ -335,7 +372,7 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	case "binary":
 		conn.netConn, err = dialBinary(ctx, host, port, configuration)
 	case "http":
-		conn.transport, conn.httpClient, err = newHTTPTransport(host, port, auth, configuration)
+		conn.transport, conn.httpClient, err = newHTTPTransport(ctx, host, port, auth, configuration)
 	default:
 		err = errors.Errorf("unrecognized transport mode %q", configuration.TransportMode)
 	}
@@ -429,7 +466,7 @@ func getHTTPClient(configuration *connectConfiguration) (httpClient *http.Client
 		httpClient = &http.Client{
 			Timeout: configuration.HttpTimeout,
 			Transport: &http.Transport{
-				TLSClientConfig:   configuration.TLSConfig,
+				TLSClientConfig:   tlsConfiguration(configuration),
 				DialContext:       configuration.dial,
 				DisableKeepAlives: configuration.DisableKeepAlives,
 			},
@@ -580,6 +617,10 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		if !success(safeStatus(response.GetStatus())) {
 			return newStatusError("Error getting the status of the operation", response.GetStatus())
 		}
+		if response.GetHasResultSet() && !c.operationHandle.HasResultSet {
+			c.operationHandle.HasResultSet = true
+			c.state = _ASYNC_ENDED
+		}
 		if response.OperationState == nil {
 			return nil
 		}
@@ -588,8 +629,12 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		case hiveserver.TOperationState_INITIALIZED_STATE, hiveserver.TOperationState_PENDING_STATE, hiveserver.TOperationState_RUNNING_STATE:
 		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
 			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
-			return newHiveError("Error while executing query", response.OperationState.String(),
-				response.GetErrorMessage(), response.GetSqlState(), response.GetErrorCode())
+			return hiveError{
+				error: errors.Errorf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
+					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
+				Message:   response.GetErrorMessage(),
+				ErrorCode: int(response.GetErrorCode()),
+			}
 		default:
 			return nil
 		}
