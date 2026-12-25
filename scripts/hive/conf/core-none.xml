@@ -1,0 +1,12 @@
+<property>
+  <name>fs.defaultFS</name>
+  <value>file:///tmp</value>
+</property>
+<property>
+  <name>hadoop.proxyuser.hdfs.groups</name>
+  <value>*</value>
+</property>
+<property>
+  <name>hadoop.proxyuser.hdfs.hosts</name>
+  <value>*</value>
+</property>

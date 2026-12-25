@@ -1,0 +1,20 @@
+<property>
+  <name>hive.server2.transport.mode</name>
+  <value>http</value>
+</property>
+<property>
+  <name>hive.server2.thrift.http.port</name>
+  <value>10000</value>
+</property>
+<property>
+  <name>hive.server2.use.SSL</name>
+  <value>true</value>
+</property>
+<property>
+  <name>hive.server2.keystore.path</name>
+  <value>/var/keytabs/hive.jks</value>
+</property>
+<property>
+  <name>hive.server2.keystore.password</name>
+  <value>changeme</value>
+</property>

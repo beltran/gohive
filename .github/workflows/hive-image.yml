@@ -1,0 +1,39 @@
+# Publishes the image with Hive that the integration tests use, so they don't have to build it.
+# If it isn't published scripts/hive.sh builds it, so nothing depends on this having run.
+name: Hive image for tests
+
+on:
+  push:
+    branches: [master]
+    paths: ["scripts/hive/**", ".github/workflows/hive-image.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-24.04}
+          - {arch: arm64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ github.token }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - run: |
+          image=$(bash scripts/hive.sh image)-${{ matrix.arch }}
+          docker build -t "$image" scripts/hive
+          docker push "$image"
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: echo "${{ github.token }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+      - run: |
+          image=$(bash scripts/hive.sh image)
+          docker buildx imagetools create -t "$image" "$image-amd64" "$image-arm64"

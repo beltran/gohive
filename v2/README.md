@@ -257,6 +257,16 @@ The thrift client is directly exposed, so the API exposed by the Hive metastore 
 ## Running tests
 Tests can be run with:
 ```
-./scripts/integration
+bash scripts/integration.sh
 ```
-This uses [dhive](https://github.com/beltran/dhive) and it will start three docker instances with Hive, the Hive metastore, and Kerberos. `kinit`, `klist`, `kdestroy` have to be installed locally. `hs2.example.com` and `hm.example.com` will have to be an alias for 127.0.0.1 in `/etc/hosts`. The krb5 configuration file should be created with `bash scripts/create_krbconf.sh`. Overall the [steps used in the travis CI](https://github.com/beltran/gohive/blob/ec69b5601829296a56ca0558693ed30c11180a94/.travis.yml#L24-L46) can be followed.
+This starts Hive, the Hive metastore and Kerberos in Docker, with the image defined in [scripts/hive](../scripts/hive). The first time the image is downloaded, or built if it can't be downloaded. `kinit`, `klist` and `kdestroy` have to be installed locally. `hs2.example.com`, `hm.example.com` and `kerberos.example.com` have to be an alias for 127.0.0.1 in `/etc/hosts`. The krb5 configuration file should be created with `bash scripts/create_krbconf.sh`.
+
+To run some tests many times, leave Hive running (from the root of the repository):
+```
+bash scripts/hive.sh start binary-none
+cd v2
+TRANSPORT=binary AUTH=NONE SSL=0 METASTORE_SKIP=1 go test -tags integration -v -run TestSQLQuery .
+cd ..
+bash scripts/hive.sh stop
+```
+The other modes are `binary-kerberos` and `http-kerberos`.

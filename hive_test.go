@@ -1105,6 +1105,8 @@ func TestWithContextSync(t *testing.T) {
 	}
 	connection, cursor, tableName := prepareTable(t, 0, 1000)
 
+	makeHiveSlow(t, cursor)
+
 	values := []int{0, 0, 0, 200, 200, 200, 300, 400, 100, 500, 1000}
 
 	for _, value := range values {
@@ -1321,6 +1323,7 @@ func TestWaitForCompletion(t *testing.T) {
 
 func TestWaitForCompletionContext(t *testing.T) {
 	connection, cursor, tableName := prepareTable(t, 0, 1000)
+	makeHiveSlow(t, cursor)
 	cursor.Execute(context.Background(), fmt.Sprintf("SELECT * FROM %s d, %s e, %s f order by d.a, e.a, f.a", tableName, tableName, tableName), true)
 	if cursor.Error() != nil {
 		t.Fatal(cursor.Error())
@@ -1343,6 +1346,7 @@ func TestWaitForCompletionContext(t *testing.T) {
 
 func TestCancel(t *testing.T) {
 	connection, cursor, tableName := prepareTable(t, 0, 1000)
+	makeHiveSlow(t, cursor)
 	start := time.Now()
 	cursor.Execute(context.Background(),
 		fmt.Sprintf("INSERT INTO %s values(1, '1')", tableName), true)
@@ -1902,6 +1906,15 @@ func insertAllTypesTableWithNulls(t *testing.T, cursor *Cursor) {
 	cursor.Execute(context.Background(), insertAll, false)
 	if cursor.Error() != nil {
 		t.Fatal(cursor.Error())
+	}
+}
+
+// makeHiveSlow makes the queries of this session that run a job take at least two seconds, even with
+// empty tables. It's for the tests that need the query to be still running when they do something.
+func makeHiveSlow(t *testing.T, cursor *Cursor) {
+	cursor.Exec(context.Background(), "SET hive.exec.parallel=true")
+	if cursor.Err != nil {
+		t.Fatal(cursor.Err)
 	}
 }
 
