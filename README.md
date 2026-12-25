@@ -24,7 +24,7 @@ go get github.com/beltran/gohive
 
 To add kerberos support GoHive requires header files to build against the GSSAPI C library. They can be installed with:
 - Ubuntu: `sudo apt-get install libkrb5-dev`
-- MacOS: `brew install homebrew/dupes/heimdal --without-x11`
+- MacOS: they are included in the Xcode command line tools, `xcode-select --install`
 - Debian: `yum install -y krb5-devel`
 
 Then:
@@ -69,7 +69,9 @@ go get -tags kerberos github.com/beltran/gohive
 
 `cursor.HasMore` may query Hive for more rows if not all of them have been received. Once the row is
 read is discarded from memory so as long as the fetch size is not too big there's no limit to how much
-data can be queried.
+data can be queried. It also returns `true` if fetching the rows fails, so `cursor.Err` has to be checked inside the loop.
+
+A connection can be used by several goroutines, as long as each one has its own cursor. They send one request at a time.
 
 ### Connection to the Hive Metastore
 
@@ -131,10 +133,10 @@ This implies setting in hive-site.xml:
 - `hive.server2.authentication = NOSASL`
 
 ### Connect using Http transport mode
-Binary transport mode is supported for auth mechanisms PLAIN, KERBEROS and NOSASL. Http transport mode is supported for PLAIN and KERBEROS:
+Binary and http transport modes support the same auth mechanisms:
 ``` go
 configuration := NewConnectConfiguration()
-configuration.HttpPath = "cliservice" // this is the default path in Hive configuration.
+configuration.HTTPPath = "cliservice" // this is the default path in Hive configuration.
 configuration.TransportMode = "http"
 configuration.Service = "hive"
 
@@ -175,7 +177,11 @@ Alternatively, using the rowmap API, `m := cursor.RowMap(context.Background())`,
 where the keys are `table_name.column_name`. This works fine with Hive but using [Spark Thirft SQL server](https://spark.apache.org/docs/latest/sql-distributed-sql-engine.html) `table_name` is not present and the keys are `column_name` and it can [lead to problems](https://github.com/beltran/gohive/issues/120) if two tables have the same column name so the `FetchOne` API should be used in this case.
 
 ## Running tests
-Tests can be run with:
+The tests that don't need any external service can be run with:
+```
+METASTORE_SKIP=1 go test .
+```
+All the tests can be run with:
 ```
 bash scripts/integration.sh
 ```
