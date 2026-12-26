@@ -109,6 +109,7 @@ The following features from version 1.x are not supported at the moment in versi
 1. **Update Connection Code**
    - Replace `gohive.Connect()` with `sql.Open()`
    - Update connection string format
+   - `FetchSize` and `MaxSize` are `fetchSize` and `maxSize` in the connection string
    - Remove manual cursor management
 
 2. **Update Query Code**

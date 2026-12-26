@@ -30,6 +30,7 @@ type fakeHive struct {
 	statusCalls    int
 	metadataCalls  int
 	fetchCalls     int
+	fetchSize      int64 // The one of the last request
 	asyncCalls     int
 	cancelCalls    int
 
@@ -43,6 +44,7 @@ type fakeHive struct {
 	onRequest func(name string)
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
+	onInfo        func() (*hiveserver.TGetInfoResp, error)
 	onExecute     func(statement string, resp *hiveserver.TExecuteStatementResp)
 	onStatus      func(call int) *hiveserver.TGetOperationStatusResp
 	onFetch       func(call int) *hiveserver.TFetchResultsResp
@@ -95,6 +97,18 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 	defer f.mu.Unlock()
 	f.closedSessions++
 	return &hiveserver.TCloseSessionResp{Status: okStatus()}, nil
+}
+
+func (f *fakeHive) GetInfo(ctx context.Context, req *hiveserver.TGetInfoReq) (*hiveserver.TGetInfoResp, error) {
+	if f.onInfo != nil {
+		return f.onInfo()
+	}
+	return infoWithStatus(okStatus()), nil
+}
+
+func infoWithStatus(status *hiveserver.TStatus) *hiveserver.TGetInfoResp {
+	name := "Fake Hive"
+	return &hiveserver.TGetInfoResp{Status: status, InfoValue: &hiveserver.TGetInfoValue{StringValue: &name}}
 }
 
 func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecuteStatementReq) (*hiveserver.TExecuteStatementResp, error) {
@@ -184,6 +198,7 @@ func (f *fakeHive) FetchResults(ctx context.Context, req *hiveserver.TFetchResul
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fetchCalls++
+	f.fetchSize = req.MaxRows
 	if f.onFetch != nil {
 		return f.onFetch(f.fetchCalls), nil
 	}
@@ -206,6 +221,7 @@ type trackingListener struct {
 	mu       sync.Mutex
 	accepted int
 	open     int
+	conns    []net.Conn
 }
 
 type trackedConn struct {
@@ -223,7 +239,20 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 	defer l.mu.Unlock()
 	l.accepted++
 	l.open++
-	return &trackedConn{Conn: conn, listener: l}, nil
+	tracked := &trackedConn{Conn: conn, listener: l}
+	l.conns = append(l.conns, tracked)
+	return tracked, nil
+}
+
+// closeConnections closes the ones that have been accepted, like a server that restarts.
+func (l *trackingListener) closeConnections() {
+	l.mu.Lock()
+	conns := l.conns
+	l.conns = nil
+	l.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 func (c *trackedConn) Close() error {
@@ -259,7 +288,11 @@ func (l *trackingListener) port() int {
 func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, address)
-	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
+	f.serve(listener)
+	return listener
+}
+
+func (f *fakeHive) serve(listener net.Listener) {
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -268,17 +301,37 @@ func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 			}
 			go func() {
 				defer conn.Close()
-				transport := thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096)
-				protocol := thrift.NewTBinaryProtocolConf(transport, nil)
-				for {
-					if ok, err := processor.Process(context.Background(), protocol, protocol); !ok || err != nil {
-						return
-					}
-				}
+				reply(f.processor(), thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096))
 			}()
 		}
 	}()
-	return listener
+}
+
+// serveBinarySASL serves connections in binary mode with auth=NONE.
+func (f *fakeHive) serveBinarySASL(t *testing.T) *trackingListener {
+	t.Helper()
+	return serveSASL(t, func(conn net.Conn) { replySASL(f.processor(), conn) })
+}
+
+func (f *fakeHive) processor() thrift.TProcessor {
+	return thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
+}
+
+// replySASL ends the negotiation of a client that uses PLAIN and replies to its requests.
+func replySASL(processor thrift.TProcessor, conn net.Conn) {
+	writeSASL(conn, COMPLETE, "")
+	reply(processor, thrift.NewTFramedTransportConf(thrift.NewTSocketFromConnConf(conn, nil), nil))
+}
+
+// reply replies to the requests until the client closes the connection.
+func reply(processor thrift.TProcessor, transport thrift.TTransport) {
+	protocol := thrift.NewTBinaryProtocolConf(transport, nil)
+	for {
+		// It isn't ok if the request can't be read. If the method returned an error it has been sent to the client.
+		if ok, _ := processor.Process(context.Background(), protocol, protocol); !ok {
+			return
+		}
+	}
 }
 
 func (f *fakeHive) beforeRequest(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {

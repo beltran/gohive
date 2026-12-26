@@ -2,6 +2,7 @@ package gohive
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,6 +26,27 @@ type DSN struct {
 	SSLInsecureSkip   bool
 	HiveConfiguration map[string]string
 	HTTPPath          string
+	FetchSize         int64  // 0 if it isn't set
+	MaxSize           uint32 // 0 if it isn't set
+}
+
+// parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
+// DSN and parsed again. It can have any character, so everything until the last @ could be part of it.
+func parseError(dsn string, err error) error {
+	const scheme = "hive://"
+	end := strings.LastIndex(dsn, "@")
+	if end < len(scheme) {
+		return err
+	}
+	username, _, hasPassword := strings.Cut(dsn[len(scheme):end], ":")
+	if !hasPassword {
+		return err
+	}
+	dsn = scheme + username + ":xxxxx" + dsn[end:]
+	if _, err := url.Parse(dsn); err != nil {
+		return err
+	}
+	return fmt.Errorf("can't parse %q. The special characters of the password have to be percent-encoded, url.UserPassword does it", dsn)
 }
 
 // ParseDSN parses a DSN string into a DSN struct
@@ -37,7 +59,7 @@ func ParseDSN(dsn string) (*DSN, error) {
 	// Do NOT remove the "hive://" prefix; let url.Parse handle it
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("invalid DSN format: %v", err)
+		return nil, fmt.Errorf("invalid DSN format: %v", parseError(dsn, err))
 	}
 
 	// Create a new DSN struct
@@ -92,12 +114,26 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if sslInsecureSkip := query.Get("sslinsecureskipverify"); sslInsecureSkip != "" {
 		parsedDSN.SSLInsecureSkip = sslInsecureSkip == "true"
 	}
+	if fetchSize := query.Get("fetchSize"); fetchSize != "" {
+		parsedDSN.FetchSize, err = strconv.ParseInt(fetchSize, 10, 64)
+		if err != nil || parsedDSN.FetchSize <= 0 {
+			return nil, fmt.Errorf("invalid fetchSize %q: it has to be a number of rows", fetchSize)
+		}
+	}
+	if maxSize := query.Get("maxSize"); maxSize != "" {
+		size, err := strconv.ParseUint(maxSize, 10, 32)
+		if err != nil || size == 0 {
+			return nil, fmt.Errorf("invalid maxSize %q: it has to be a number of bytes, up to %d", maxSize, uint32(math.MaxUint32))
+		}
+		parsedDSN.MaxSize = uint32(size)
+	}
 
 	// Collect all other query parameters as Hive configuration properties
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
-			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" {
+			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
+			key == "fetchSize" || key == "maxSize" {
 			continue
 		}
 		if len(values) > 0 {

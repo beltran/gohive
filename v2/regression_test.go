@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"crypto/tls"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -14,14 +15,17 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
+	"github.com/beltran/gohive/v2/hive_metastore"
 	"github.com/beltran/gohive/v2/hiveserver"
 )
 
@@ -818,6 +822,32 @@ func TestConnectHonorsContext(t *testing.T) {
 	}
 }
 
+func TestDatabaseIsQuoted(t *testing.T) {
+	for database, expected := range map[string]string{
+		"default":    "USE `default`",
+		"user":       "USE `user`",
+		"2024_sales": "USE `2024_sales`",
+		"`my-db`":    "USE `my-db`",
+		"catalog.db": "USE catalog.db",
+		"`cat`.`db`": "USE `cat`.`db`",
+		"":           "",
+	} {
+		t.Run(database, func(t *testing.T) {
+			hive := &fakeHive{}
+			db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL", Database: database})
+			defer db.Close()
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() {
+				if statements := strings.Join(hive.statements, "; "); statements != expected {
+					t.Errorf("got %q, want %q", statements, expected)
+				}
+			})
+		})
+	}
+}
+
 // There's no need to wait for the reply to the USE, because the session is closed.
 func TestContextEndsWhileSelectingTheDatabase(t *testing.T) {
 	hive := &fakeHive{compileTime: 1500 * time.Millisecond}
@@ -1001,6 +1031,339 @@ func TestIPv6Host(t *testing.T) {
 		}
 		db.Close()
 	}
+}
+
+// --- Connections that don't work anymore ---
+
+// The server replies this without executing the statement, so it can be repeated in a new session.
+func TestLostSession(t *testing.T) {
+	for server, message := range map[string]string{
+		"Hive and Spark":        "Invalid SessionHandle: SessionHandle [7a3f3b0e-6b4e-4b6e-9d0c-1f2e3d4c5b6a]",
+		"Impala":                "Invalid session id: 8a4c0d2f6b1e3a57:9d2e4f6081a3c5e7",
+		"Impala, after a while": "Client session expired due to more than 60s of inactivity (last activity was at: 2026-01-02 03:04:05).",
+	} {
+		for _, transport := range []string{"binary", "http"} {
+			t.Run(server+" "+transport, func(t *testing.T) {
+				var lost atomic.Bool
+				hive := &fakeHive{onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
+					resp.OperationHandle.HasResultSet = false
+					if lost.CompareAndSwap(true, false) {
+						resp.Status, resp.OperationHandle = errorStatus(message), nil
+					}
+				}}
+				db := openDB(t, hive.serveDSN(t, transport))
+				if err := db.Ping(); err != nil {
+					t.Fatal(err)
+				}
+
+				lost.Store(true)
+				if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+					t.Errorf("the statement should be repeated in a new session: %v", err)
+				}
+				hive.read(func() {
+					if hive.openSessions != 2 {
+						t.Errorf("%d sessions were opened, want 2", hive.openSessions)
+					}
+				})
+
+				// The statements of a sql.Conn can't be moved to another session, it could have temporary tables
+				conn, err := db.Conn(context.Background())
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer conn.Close()
+				lost.Store(true)
+				_, err = conn.ExecContext(context.Background(), "INSERT INTO t VALUES (1)")
+				if !errors.Is(err, driver.ErrBadConn) || !strings.Contains(err.Error(), message) {
+					t.Errorf("the error should include the one of the server: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// If the server doesn't reply it isn't known whether it has executed the statement, so it can't be repeated.
+func TestServerClosesTheConnectionWhileExecuting(t *testing.T) {
+	var closes atomic.Bool
+	var requests atomic.Int32
+	hive := &fakeHive{onExecute: noResultSet, onRequest: func(name string) {
+		if name == "ExecuteStatement" && closes.Load() {
+			requests.Add(1)
+			runtime.Goexit() // It closes the connection
+		}
+	}}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	closes.Store(true)
+	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err == nil {
+		t.Error("expected an error, the server didn't reply")
+	}
+	if requests.Load() != 1 {
+		t.Errorf("the statement was sent %d times", requests.Load())
+	}
+	closes.Store(false)
+	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Errorf("the next statement should use a new connection: %v", err)
+	}
+}
+
+func TestServerClosesIdleConnections(t *testing.T) {
+	certificate, err := tls.X509KeyPair(generateSelfSignedCert(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, tlsConfig := range map[string]*tls.Config{"plain": nil, "tls": {Certificates: []tls.Certificate{certificate}}} {
+		t.Run(name, func(t *testing.T) {
+			listener := newTrackingListener(t, "127.0.0.1:0")
+			hive := &fakeHive{onExecute: noResultSet}
+			config := Config{Host: "127.0.0.1", Port: listener.port(), Auth: "NOSASL"}
+			if tlsConfig == nil {
+				hive.serve(listener)
+			} else {
+				hive.serve(tls.NewListener(listener, tlsConfig))
+				config.SSLInsecureSkip = true
+			}
+			db := OpenDB(config)
+			defer db.Close()
+			db.SetMaxOpenConns(1)
+			for i := 0; i < 3; i++ {
+				if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+					t.Errorf("the server closed the connection before the statement: %v", err)
+				}
+				listener.closeConnections()
+				time.Sleep(20 * time.Millisecond) // For the client to receive it
+			}
+		})
+	}
+}
+
+// Part of the reply is still in the socket after failing to read it. Another request, like the one that closes the
+// operation, would read it as its reply. In this case it would wait for more than 30 MB.
+func TestReplyThatCannotBeRead(t *testing.T) {
+	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+		rows := intRows(true, 7)
+		if call == 1 {
+			rows.Status = nil // It's mandatory
+		}
+		return rows
+	}}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	within(t, 3*time.Second, func() {
+		var id int
+		if err := db.QueryRow("SELECT * FROM t").Scan(&id); err == nil {
+			t.Error("expected an error, the reply doesn't have a status")
+		}
+		if err := db.QueryRow("SELECT * FROM t").Scan(&id); err != nil || id != 7 {
+			t.Errorf("the next query should use a new connection, got %d, error: %v", id, err)
+		}
+	})
+}
+
+// After a restart Hive rejects the cookies of the previous process with a 500. The errors of a proxy are temporary.
+func TestHTTPErrors(t *testing.T) {
+	for code, sessions := range map[int]int{
+		http.StatusInternalServerError: 2,
+		http.StatusUnauthorized:        2,
+		http.StatusGatewayTimeout:      1,
+	} {
+		t.Run(strconv.Itoa(code), func(t *testing.T) {
+			var fails atomic.Bool
+			hive := &fakeHive{onExecute: noResultSet}
+			db := openDB(t, httpDSN(hive.serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				if fails.Load() {
+					w.WriteHeader(code)
+				}
+			})))
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			fails.Store(true)
+			if _, err := db.Exec("INSERT INTO t VALUES (1)"); err == nil {
+				t.Error("expected an error")
+			}
+			fails.Store(false)
+			if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+				t.Error(err)
+			}
+			hive.read(func() {
+				if hive.openSessions != sessions {
+					t.Errorf("%d sessions were opened, want %d", hive.openSessions, sessions)
+				}
+			})
+		})
+	}
+}
+
+func TestPing(t *testing.T) {
+	for _, transport := range []string{"binary", "http"} {
+		// ping pings twice, the first time it opens the connection
+		ping := func(t *testing.T, ctx context.Context, second func() (*hiveserver.TGetInfoResp, error)) (hive *fakeHive, db *sql.DB, err error) {
+			var hook atomic.Value
+			hive = &fakeHive{onExecute: noResultSet}
+			ok := func() (*hiveserver.TGetInfoResp, error) { return infoWithStatus(okStatus()), nil }
+			hook.Store(ok)
+			hive.onInfo = func() (*hiveserver.TGetInfoResp, error) {
+				return hook.Load().(func() (*hiveserver.TGetInfoResp, error))()
+			}
+			db = openDB(t, hive.serveDSN(t, transport))
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			hook.Store(second)
+			err = db.PingContext(ctx)
+			hook.Store(ok)
+			return
+		}
+		sessions := func(t *testing.T, hive *fakeHive, db *sql.DB, expected int) {
+			t.Helper()
+			if err := db.Ping(); err != nil {
+				t.Error(err)
+			}
+			hive.read(func() {
+				if hive.openSessions != expected {
+					t.Errorf("%d sessions were opened, want %d", hive.openSessions, expected)
+				}
+			})
+		}
+		t.Run("lost session "+transport, func(t *testing.T) {
+			hive, db, err := ping(t, context.Background(), func() (*hiveserver.TGetInfoResp, error) {
+				return infoWithStatus(errorStatus("Invalid SessionHandle: SessionHandle [7a3f3b0e]")), nil
+			})
+			if err == nil {
+				t.Error("expected an error")
+			}
+			sessions(t, hive, db, 2)
+		})
+		t.Run("not supported "+transport, func(t *testing.T) {
+			hive, db, err := ping(t, context.Background(), func() (*hiveserver.TGetInfoResp, error) {
+				return infoWithStatus(errorStatus("Unsupported operation")), nil
+			})
+			if err != nil {
+				t.Errorf("the server replied: %v", err)
+			}
+			sessions(t, hive, db, 1)
+		})
+		t.Run("exception "+transport, func(t *testing.T) {
+			hive, db, err := ping(t, context.Background(), func() (*hiveserver.TGetInfoResp, error) {
+				return nil, errors.New("not implemented")
+			})
+			if err != nil {
+				t.Errorf("the server replied: %v", err)
+			}
+			sessions(t, hive, db, 1)
+		})
+		t.Run("no reply "+transport, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			within(t, time.Second, func() {
+				_, _, err := ping(t, ctx, func() (*hiveserver.TGetInfoResp, error) {
+					time.Sleep(1500 * time.Millisecond)
+					return infoWithStatus(okStatus()), nil
+				})
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+				}
+			})
+		})
+	}
+}
+
+// --- Sizes ---
+
+func TestFetchSize(t *testing.T) {
+	hive := &fakeHive{}
+	listener := hive.serveBinary(t, "127.0.0.1:0")
+	config := Config{Host: "127.0.0.1", Port: listener.port(), Auth: "NOSASL"}
+	withFetchSize := config
+	withFetchSize.FetchSize = 5000
+	for name, tc := range map[string]struct {
+		db       *sql.DB
+		expected int64
+	}{
+		"dsn":            {openDB(t, binaryDSN(listener)+"&fetchSize=5000"), 5000},
+		"dsn default":    {openDB(t, binaryDSN(listener)), 1000},
+		"config":         {OpenDB(withFetchSize), 5000},
+		"config default": {OpenDB(config), 1000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer tc.db.Close()
+			rows, err := tc.db.Query("SELECT * FROM t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() {
+				if hive.fetchSize != tc.expected {
+					t.Errorf("%d rows were requested, want %d", hive.fetchSize, tc.expected)
+				}
+			})
+		})
+	}
+}
+
+func TestMaxSize(t *testing.T) {
+	const rows = 10000 // About 40 KB
+	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp { return intRows(false, make([]int32, rows)...) }}
+	port := hive.serveBinarySASL(t).port()
+	dsn := "hive://127.0.0.1:" + strconv.Itoa(port) + "/default?auth=NONE"
+	config := func(maxSize uint32) *sql.DB { return OpenDB(Config{Host: "127.0.0.1", Port: port, MaxSize: maxSize}) }
+	for name, tc := range map[string]struct {
+		db   *sql.DB
+		fits bool
+	}{
+		"dsn too small":    {openDB(t, dsn+"&maxSize=30000"), false},
+		"dsn":              {openDB(t, dsn+"&maxSize=50000"), true},
+		"dsn default":      {openDB(t, dsn), true},
+		"config too small": {config(30000), false},
+		"config":           {config(50000), true},
+		"config default":   {config(0), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer tc.db.Close()
+			// It can be used again after failing
+			for i := 0; i < 2; i++ {
+				result, err := tc.db.Query("SELECT * FROM t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := 0
+				for ; n < rows && result.Next(); n++ {
+				}
+				err = result.Err()
+				result.Close()
+				if tc.fits && (err != nil || n != rows) {
+					t.Errorf("read %d rows, error: %v", n, err)
+				}
+				if !tc.fits && (err == nil || !strings.Contains(err.Error(), "maxSize")) {
+					t.Errorf("the error should say how to change the maximum: %v", err)
+				}
+			}
+		})
+	}
+	t.Run("metastore", func(t *testing.T) {
+		// The reply says that it has 20000 bytes
+		port := serveSASL(t, func(conn net.Conn) {
+			writeSASL(conn, COMPLETE, "")
+			binary.Write(conn, binary.BigEndian, uint32(20000))
+			io.Copy(io.Discard, conn)
+		}).port()
+		client, err := ConnectToMetastore("127.0.0.1", port, "NONE", &MetastoreConnectConfiguration{TransportMode: "binary", MaxSize: 10000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		within(t, 3*time.Second, func() {
+			if _, err := client.Client.GetAllDatabases(context.Background()); err == nil || !strings.Contains(err.Error(), "MaxSize") {
+				t.Errorf("the error should say how to change the maximum: %v", err)
+			}
+		})
+	})
 }
 
 // --- TLS ---
@@ -1192,6 +1555,99 @@ func TestMetastoreFillsCredentials(t *testing.T) {
 	if configuration.Username == "" || configuration.Password != "x" {
 		t.Errorf("the configuration should have the default credentials: %q %q", configuration.Username, configuration.Password)
 	}
+}
+
+// --- Metastore ---
+
+// slowMetastore takes some time to reply. Only this method is implemented, any other panics.
+type slowMetastore struct {
+	hive_metastore.ThriftHiveMetastore
+	delay time.Duration
+}
+
+func (m *slowMetastore) GetAllDatabases(ctx context.Context) ([]string, error) {
+	time.Sleep(m.delay)
+	return []string{"default"}, nil
+}
+
+func TestMetastoreHonorsContext(t *testing.T) {
+	// connectTo returns a client that waits for gracePeriod after a context ends
+	connectTo := func(t *testing.T, delay, gracePeriod time.Duration) (*trackingListener, *HiveMetastoreClient) {
+		processor := hive_metastore.NewThriftHiveMetastoreProcessor(&slowMetastore{delay: delay})
+		listener := serveSASL(t, func(conn net.Conn) { replySASL(processor, conn) })
+		client, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		client.Client.Client_().(*metastoreCaller).conn.gracePeriod = gracePeriod
+		return listener, client
+	}
+	closed := func(t *testing.T, listener *trackingListener) {
+		t.Helper()
+		eventually(t, "the connection to be closed", func() bool {
+			_, open := listener.counts()
+			return open == 0
+		})
+	}
+
+	t.Run("the server doesn't reply while connecting", func(t *testing.T) {
+		listener := serveSASL(t, func(conn net.Conn) { io.Copy(io.Discard, conn) })
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() {
+			client, err := ConnectToMetastoreContext(ctx, "127.0.0.1", listener.port(), "NONE", nil)
+			if client != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got client %v and error %v, want %v", client, err, context.DeadlineExceeded)
+			}
+		})
+		closed(t, listener)
+	})
+	t.Run("the server rejects the client", func(t *testing.T) {
+		listener := serveSASL(t, func(conn net.Conn) {
+			writeSASL(conn, BAD, "wrong password")
+			io.Copy(io.Discard, conn)
+		})
+		if _, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil); err == nil {
+			t.Error("expected an error")
+		}
+		closed(t, listener)
+	})
+	t.Run("the server doesn't reply to a request", func(t *testing.T) {
+		listener, client := connectTo(t, time.Second, 100*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() {
+			if _, err := client.Client.GetAllDatabases(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+			}
+			if _, err := client.Client.GetAllDatabases(context.Background()); err == nil {
+				t.Error("the connection should be closed, the reply could be the one of the previous request")
+			}
+		})
+		closed(t, listener)
+	})
+	// Contexts were ignored before, so there can be programs that use one that has ended
+	t.Run("the server replies after the context ends", func(t *testing.T) {
+		_, client := connectTo(t, 200*time.Millisecond, closeSessionTimeout)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for i := 0; i < 2; i++ {
+			databases, err := client.Client.GetAllDatabases(ctx)
+			if err != nil || len(databases) != 1 {
+				t.Errorf("got %v, error: %v", databases, err)
+			}
+		}
+	})
+	t.Run("the server can't be reached", func(t *testing.T) {
+		listener := newTrackingListener(t, "127.0.0.1:0")
+		listener.Close()
+		_, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil)
+		var exception thrift.TTransportException
+		if !errors.As(err, &exception) || exception.TypeId() != thrift.NOT_OPEN || !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Errorf("the error should be like the one of thrift: %v", err)
+		}
+	})
 }
 
 // digestResponse is what the server sends to prove that it also knows the password, see RFC 2831.

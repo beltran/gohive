@@ -67,6 +67,12 @@ for rows.Next() {
 }
 ```
 
+The special characters of the username and the password have to be percent-encoded. `url.UserPassword` does it:
+
+```go
+dsn := "hive://" + url.UserPassword("username", "p#ss%w/rd").String() + "@hs2.example.com:10000/default"
+```
+
 ## Supported connections
 ### Connect with SASL KERBEROS:
 ``` go
@@ -139,6 +145,16 @@ This implies setting in hive-site.xml:
 - `hive.server2.authentication = KERBEROS`, or `NONE`
 - `hive.server2.transport.mode = http`
 - `hive.server2.thrift.http.port = 10001`
+
+## Reading big results
+The driver gets the rows in groups of 1000. When the network is slow, reading a big result is faster with bigger groups:
+``` go
+db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/default?fetchSize=10000&maxSize=100000000")
+```
+- `fetchSize` is the number of rows in each group. Hive doesn't send more than `hive.server2.thrift.resultset.max.fetch.size`, which is 10000 by default.
+- `maxSize` is the maximum size in bytes of the messages of the server, 16384000 by default. A query fails if a group is bigger, so it may have to be increased with `fetchSize`, or when the rows are big. It's only used in binary mode, and not with `auth=NOSASL`.
+
+In `Config` (see the next section) they are `FetchSize` and `MaxSize`.
 
 ## Programmatic Connection (HiveConnector)
 
@@ -253,6 +269,8 @@ The thrift client is directly exposed, so the API exposed by the Hive metastore 
     log.Println("databases ", databases)
     connection.Close()
 ```
+
+If the context of a request ends, the metastore has 10 more seconds to reply. After that the request returns the error of the context and the connection is closed, so another one has to be opened. `ConnectToMetastoreContext` is like `ConnectToMetastore` with a context for connecting.
 
 ## Running tests
 Tests can be run with:

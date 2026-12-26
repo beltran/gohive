@@ -27,6 +27,8 @@ type Config struct {
 	SSLCAFile         string
 	SSLInsecureSkip   bool
 	HiveConfiguration map[string]string
+	FetchSize         int64  // How many rows to get in each request, 1000 by default
+	MaxSize           uint32 // Maximum size in bytes of a message in binary mode, 16384000 by default. NOSASL doesn't have one
 }
 
 var _ driver.Connector = (*HiveConnector)(nil)
@@ -63,6 +65,7 @@ func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		connCfg.Service = "hive"
 	}
 	connCfg.HiveConfiguration = c.cfg.HiveConfiguration
+	connCfg.setSizes(c.cfg.FetchSize, c.cfg.MaxSize)
 
 	tlsConfig, err := c.cfg.tlsConfig()
 	if err != nil {

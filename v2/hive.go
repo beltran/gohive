@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os/user"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -66,8 +67,8 @@ type connection struct {
 	// How long to wait, after a context ends, for the replies that are needed to clean up in the server.
 	// In binary mode for all of them, see requestContext.
 	gracePeriod time.Duration
-	// The socket was closed because the server didn't reply to a request in time. Only in binary mode.
-	aborted atomic.Bool
+	// The connection doesn't work anymore, see abortableClient
+	broken atomic.Bool
 }
 
 // connectConfiguration is the configuration for the connection
@@ -109,6 +110,16 @@ func newConnectConfiguration() *connectConfiguration {
 		TLSConfig:            nil,
 		ZookeeperNamespace:   zookeeperDefaultNamespace,
 		MaxSize:              defaultMaxLength,
+	}
+}
+
+// setSizes keeps the default of the ones that aren't set
+func (c *connectConfiguration) setSizes(fetchSize int64, maxSize uint32) {
+	if fetchSize > 0 {
+		c.FetchSize = fetchSize
+	}
+	if maxSize > 0 {
+		c.MaxSize = maxSize
 	}
 }
 
@@ -407,9 +418,7 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		}
 	}
 	conn.client = hiveserver.NewTCLIServiceClientFactory(conn.transport, thrift.NewTBinaryProtocolFactoryDefault())
-	if conn.netConn != nil {
-		conn.client = hiveserver.NewTCLIServiceClient(&abortableClient{TClient: conn.client.Client_(), conn: conn})
-	}
+	conn.client = hiveserver.NewTCLIServiceClient(&abortableClient{TClient: conn.client.Client_(), conn: conn})
 
 	openSession := hiveserver.NewTOpenSessionReq()
 	openSession.ClientProtocol = hiveserver.TProtocolVersion_HIVE_CLI_SERVICE_PROTOCOL_V6
@@ -431,7 +440,7 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	if configuration.Database != "" {
 		cursor := conn.cursor()
 		defer cursor.close(ctx)
-		cursor.exec(ctx, "USE "+configuration.Database)
+		cursor.exec(ctx, "USE "+quoteDatabase(configuration.Database))
 		if cursor.Err != nil {
 			return nil, cursor.Err
 		}
@@ -440,6 +449,17 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	// While connecting it's not needed: if the context ends the session is closed, with everything in it
 	conn.gracePeriod = closeSessionTimeout
 	return conn, nil
+}
+
+var plainName = regexp.MustCompile("^[0-9A-Za-z_]+$")
+
+// quoteDatabase quotes a name that could be a keyword, like user, or start with a digit. The ones with other
+// characters aren't changed, they can be already quoted or have a catalog.
+func quoteDatabase(name string) string {
+	if plainName.MatchString(name) {
+		return "`" + name + "`"
+	}
+	return name
 }
 
 type cookieDedupTransport struct {
@@ -623,6 +643,10 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	}
 	if !success(safeStatus(responseExecute.GetStatus())) {
 		c.Err = newStatusError("Error while executing query", responseExecute.GetStatus())
+		if sessionIsLost(responseExecute.GetStatus()) {
+			// The statement hasn't been executed, with this error database/sql repeats it in another connection
+			c.Err = fmt.Errorf("%w (%w)", c.Err, driver.ErrBadConn)
+		}
 		return
 	}
 	if responseExecute.OperationHandle == nil {
@@ -1384,6 +1408,15 @@ func getTotalRows(columns []*hiveserver.TColumn) (int, error) {
 	return 0, errors.New("All columns seem empty")
 }
 
+// sessionIsLost returns whether the server doesn't know the session, because it has expired or the server has restarted
+func sessionIsLost(status *hiveserver.TStatus) bool {
+	status = safeStatus(status)
+	message := status.GetErrorMessage()
+	return status.StatusCode == hiveserver.TStatusCode_INVALID_HANDLE_STATUS ||
+		strings.HasPrefix(message, "Invalid SessionHandle") || // Hive and Spark
+		strings.HasPrefix(message, "Invalid session id") || strings.HasPrefix(message, "Client session expired") // Impala
+}
+
 func safeStatus(status *hiveserver.TStatus) *hiveserver.TStatus {
 	if status == nil {
 		return &DEFAULT_STATUS
@@ -1414,18 +1447,23 @@ func (c *connection) cursor() *cursor {
 // requests already honor the context. Same as in context.AfterFunc, stop returns false if it was
 // too late to stop it.
 func (c *connection) abortWhenDone(ctx context.Context) (stop func() bool) {
-	return context.AfterFunc(ctx, func() {
-		if tlsConn, ok := c.netConn.(*tls.Conn); ok {
-			// Closing the TLS connection would try to notify the server
-			tlsConn.NetConn().Close()
-		} else if c.netConn != nil {
-			c.netConn.Close()
-		}
-	})
+	return context.AfterFunc(ctx, c.closeSocket)
 }
 
-// abortableClient interrupts the requests in binary mode when their context ends. The connection can't be used
-// after that: if the reply arrived later it would be read as the one of the next request.
+// closeSocket closes the socket without notifying the server. In http mode it does nothing.
+func (c *connection) closeSocket() {
+	if tlsConn, ok := c.netConn.(*tls.Conn); ok {
+		// Closing the TLS connection would try to notify the server
+		tlsConn.NetConn().Close()
+	} else if c.netConn != nil {
+		c.netConn.Close()
+	}
+}
+
+// abortableClient interrupts the requests in binary mode when their context ends, and marks the connections that
+// can't be used after a request. In binary mode it's when the reply hasn't been read completely, because what's left
+// would be read as the reply to the next request. In http mode each reply is separate, it's when the server rejects
+// the connection.
 type abortableClient struct {
 	thrift.TClient
 	conn *connection
@@ -1434,10 +1472,37 @@ type abortableClient struct {
 func (c *abortableClient) Call(ctx context.Context, method string, args, result thrift.TStruct) (thrift.ResponseMeta, error) {
 	stop := c.conn.abortWhenDone(ctx)
 	meta, err := c.TClient.Call(ctx, method, args, result)
-	if !stop() {
-		c.conn.aborted.Store(true)
+	interrupted := !stop()
+	if c.conn.netConn == nil {
+		if isRejection(err) {
+			c.conn.broken.Store(true)
+		}
+	} else if interrupted || (err != nil && !isReply(err)) {
+		c.conn.broken.Store(true)
+		c.conn.closeSocket()
 	}
 	return meta, err
+}
+
+// isReply returns whether an error is what the server replied to the request
+func isReply(err error) bool {
+	var exception thrift.TApplicationException
+	if !errors.As(err, &exception) {
+		return false
+	}
+	switch exception.TypeId() {
+	case thrift.WRONG_METHOD_NAME, thrift.BAD_SEQUENCE_ID, thrift.INVALID_MESSAGE_TYPE_EXCEPTION:
+		// It was the reply to another request
+		return false
+	}
+	return true
+}
+
+// isRejection returns whether an error in http mode will be the same for all the requests of the connection. After
+// a restart Hive replies with a 500, because the cookie of the connection was signed by the previous process.
+// Others can be temporary, like the ones of a proxy, and they don't close the session.
+func isRejection(err error) bool {
+	return err != nil && (strings.HasSuffix(err.Error(), "HTTP Response code: 401") || strings.HasSuffix(err.Error(), "HTTP Response code: 500"))
 }
 
 // requestContext returns the context for a request whose reply isn't needed if ctx ends. In http mode it's ctx. In
@@ -1448,6 +1513,29 @@ func (c *connection) requestContext(ctx context.Context) (requestCtx context.Con
 		return ctx, func() bool { return true }
 	}
 	return withGracePeriod(ctx, c.gracePeriod)
+}
+
+// ping checks that the server replies and that it hasn't lost the session. The JDBC driver uses the same request.
+func (c *connection) ping(ctx context.Context) error {
+	request := hiveserver.NewTGetInfoReq()
+	request.SessionHandle = c.sessionHandle
+	request.InfoType = hiveserver.TGetInfoType_CLI_DBMS_NAME
+	c.clientMu.Lock()
+	response, err := c.client.GetInfo(ctx, request)
+	c.clientMu.Unlock()
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isReply(err) {
+			return nil
+		}
+		return err
+	}
+	if sessionIsLost(response.GetStatus()) {
+		return fmt.Errorf("%w (%w)", newStatusError("Error checking the connection", response.GetStatus()), driver.ErrBadConn)
+	}
+	return nil
 }
 
 // close closes the session and releases the resources of the connection

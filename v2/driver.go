@@ -39,6 +39,7 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 	config.TransportMode = dsn.TransportMode
 	config.Service = dsn.Service
 	config.HiveConfiguration = dsn.HiveConfiguration
+	config.setSizes(dsn.FetchSize, dsn.MaxSize)
 	if dsn.HTTPPath != "" {
 		config.HTTPPath = dsn.HTTPPath
 	}
@@ -88,9 +89,11 @@ type sqlConnection struct {
 
 // If the methods don't have the exact signature database/sql doesn't use them, and the context is lost
 var (
-	_ driver.ExecerContext  = (*sqlConnection)(nil)
-	_ driver.QueryerContext = (*sqlConnection)(nil)
-	_ driver.Validator      = (*sqlConnection)(nil)
+	_ driver.ExecerContext   = (*sqlConnection)(nil)
+	_ driver.QueryerContext  = (*sqlConnection)(nil)
+	_ driver.Validator       = (*sqlConnection)(nil)
+	_ driver.SessionResetter = (*sqlConnection)(nil)
+	_ driver.Pinger          = (*sqlConnection)(nil)
 )
 
 func namedValues(args []driver.Value) []driver.NamedValue {
@@ -110,7 +113,21 @@ func (c *sqlConnection) Close() error {
 
 // IsValid implements driver.Validator. If it returns false database/sql closes the connection instead of reusing it.
 func (c *sqlConnection) IsValid() bool {
-	return !c.conn.aborted.Load()
+	return !c.conn.broken.Load()
+}
+
+// ResetSession implements driver.SessionResetter. database/sql calls it before reusing a connection, and uses another
+// one if it returns this error. In http mode there isn't a socket to check.
+func (c *sqlConnection) ResetSession(ctx context.Context) error {
+	if c.conn.netConn != nil && !c.conn.transport.IsOpen() {
+		return driver.ErrBadConn
+	}
+	return nil
+}
+
+// Ping implements driver.Pinger. Without it database/sql doesn't check the connections that it reuses.
+func (c *sqlConnection) Ping(ctx context.Context) error {
+	return c.conn.ping(ctx)
 }
 
 // Begin starts and returns a new transaction.
