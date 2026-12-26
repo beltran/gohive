@@ -21,6 +21,7 @@
  * fb303.thrift
  */
 
+namespace go gohivemeta.fb303
 namespace java com.facebook.fb303
 namespace cpp facebook.fb303
 namespace perl Facebook.FB303
