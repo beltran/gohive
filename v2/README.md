@@ -67,6 +67,12 @@ for rows.Next() {
 }
 ```
 
+The special characters of the username and the password have to be percent-encoded. `url.UserPassword` does it:
+
+```go
+dsn := "hive://" + url.UserPassword("username", "p#ss%w/rd").String() + "@hs2.example.com:10000/default"
+```
+
 ## Supported connections
 ### Connect with SASL KERBEROS:
 ``` go

@@ -1,6 +1,8 @@
 package gohive
 
 import (
+	"net/url"
+	"strings"
 	"testing"
 )
 
@@ -87,6 +89,35 @@ func TestParseDSN_Valid(t *testing.T) {
 				t.Errorf("got %+v, want %+v", dsn, tc.expect)
 			}
 		})
+	}
+}
+
+// The errors are usually logged
+func TestParseDSN_ErrorsDoNotHaveThePassword(t *testing.T) {
+	for _, password := range []string{"S3cret%Word", "S3cret#Word", "S3cret?Word", "S3cret/Word", "S3cret%Word/%", "S3cret@%Word", "S3cret:%Word", "S3cret Word", "S3cret\nWord", "S3cret[Word"} {
+		_, err := ParseDSN("hive://myUser:" + password + "@host:10000/db?auth=NONE")
+		if err == nil || strings.Contains(err.Error(), "S3cret") || strings.Contains(err.Error(), "Word") {
+			t.Errorf("password %q: the error is %v", password, err)
+			continue
+		}
+		if !strings.Contains(err.Error(), "url.UserPassword") {
+			t.Errorf("password %q: the error should say how to fix it: %v", password, err)
+		}
+
+		dsn, err := ParseDSN("hive://" + url.UserPassword("myUser", password).String() + "@host:10000/db?auth=NONE")
+		if err != nil || dsn.Password != password {
+			t.Errorf("password %q: got %+v, error: %v", password, dsn, err)
+		}
+	}
+
+	// The password is right, the problem is another one
+	_, err := ParseDSN("hive://myUser:S3cretWord@host:abc/db")
+	if err == nil || strings.Contains(err.Error(), "S3cretWord") || !strings.Contains(err.Error(), `invalid port ":abc"`) {
+		t.Errorf("the error should be about the port: %v", err)
+	}
+	_, err = ParseDSN("hive://host:abc/db")
+	if err == nil || err.Error() != `invalid DSN format: parse "hive://host:abc/db": invalid port ":abc" after host` {
+		t.Errorf("without a password the error should be the one of url.Parse: %v", err)
 	}
 }
 

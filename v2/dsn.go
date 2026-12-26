@@ -30,6 +30,25 @@ type DSN struct {
 	MaxSize           uint32 // 0 if it isn't set
 }
 
+// parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
+// DSN and parsed again. It can have any character, so everything until the last @ could be part of it.
+func parseError(dsn string, err error) error {
+	const scheme = "hive://"
+	end := strings.LastIndex(dsn, "@")
+	if end < len(scheme) {
+		return err
+	}
+	username, _, hasPassword := strings.Cut(dsn[len(scheme):end], ":")
+	if !hasPassword {
+		return err
+	}
+	dsn = scheme + username + ":xxxxx" + dsn[end:]
+	if _, err := url.Parse(dsn); err != nil {
+		return err
+	}
+	return fmt.Errorf("can't parse %q. The special characters of the password have to be percent-encoded, url.UserPassword does it", dsn)
+}
+
 // ParseDSN parses a DSN string into a DSN struct
 func ParseDSN(dsn string) (*DSN, error) {
 	// Check if the DSN starts with "hive://"
@@ -40,7 +59,7 @@ func ParseDSN(dsn string) (*DSN, error) {
 	// Do NOT remove the "hive://" prefix; let url.Parse handle it
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return nil, fmt.Errorf("invalid DSN format: %v", err)
+		return nil, fmt.Errorf("invalid DSN format: %v", parseError(dsn, err))
 	}
 
 	// Create a new DSN struct
