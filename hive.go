@@ -1308,7 +1308,11 @@ func (c *Cursor) pollUntilData(ctx context.Context) error {
 		if c.fetchErr = c.fetchRows(); c.fetchErr != nil {
 			return c.fetchErr
 		}
-		if c.totalRows > 0 || c.state == _FINISHED {
+		if c.state == _FINISHED {
+			// All the rows have been read, so it doesn't matter if the context ended during this request
+			return nil
+		}
+		if c.totalRows > 0 {
 			break
 		}
 		// There are no rows yet but there will be

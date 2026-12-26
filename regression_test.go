@@ -662,6 +662,28 @@ func TestContextIsDone(t *testing.T) {
 			t.Errorf("the rows can still be read with another context: %v", cursor.Err)
 		}
 	})
+	t.Run("fetching when all the rows have been read", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(background)
+		defer cancel()
+		hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+			if call == 1 {
+				return intRows(false, 1, 2)
+			}
+			cancel()
+			return intRows(false)
+		}}
+		cursor := hive.serveBinary(t, "127.0.0.1:0").execute(t, "SELECT id FROM t")
+		count := 0
+		for cursor.HasMore(ctx) {
+			if cursor.RowMap(ctx); cursor.Err != nil {
+				break
+			}
+			count++
+		}
+		if cursor.Err != nil || count != 2 {
+			t.Errorf("the 2 rows were read before the context ended, got %d, error: %v", count, cursor.Err)
+		}
+	})
 	t.Run("sending logs that nobody reads", func(t *testing.T) {
 		cursor := (&fakeHive{onStatus: running}).serveBinary(t, "127.0.0.1:0").cursor(t)
 		cursor.Logs = make(chan []string)
