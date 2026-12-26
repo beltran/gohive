@@ -140,6 +140,16 @@ This implies setting in hive-site.xml:
 - `hive.server2.transport.mode = http`
 - `hive.server2.thrift.http.port = 10001`
 
+## Reading big results
+The driver gets the rows in groups of 1000. When the network is slow, reading a big result is faster with bigger groups:
+``` go
+db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/default?fetchSize=10000&maxSize=100000000")
+```
+- `fetchSize` is the number of rows in each group. Hive doesn't send more than `hive.server2.thrift.resultset.max.fetch.size`, which is 10000 by default.
+- `maxSize` is the maximum size in bytes of the messages of the server, 16384000 by default. A query fails if a group is bigger, so it may have to be increased with `fetchSize`, or when the rows are big. It's only used in binary mode, and not with `auth=NOSASL`.
+
+In `Config` (see the next section) they are `FetchSize` and `MaxSize`.
+
 ## Programmatic Connection (HiveConnector)
 
 Instead of building a DSN string, you can use `HiveConnector` with a structured `Config`. This is useful when integrating with GORM or when connection parameters come from application config.

@@ -2,6 +2,7 @@ package gohive
 
 import (
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,6 +26,8 @@ type DSN struct {
 	SSLInsecureSkip   bool
 	HiveConfiguration map[string]string
 	HTTPPath          string
+	FetchSize         int64  // 0 if it isn't set
+	MaxSize           uint32 // 0 if it isn't set
 }
 
 // ParseDSN parses a DSN string into a DSN struct
@@ -92,12 +95,26 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if sslInsecureSkip := query.Get("sslinsecureskipverify"); sslInsecureSkip != "" {
 		parsedDSN.SSLInsecureSkip = sslInsecureSkip == "true"
 	}
+	if fetchSize := query.Get("fetchSize"); fetchSize != "" {
+		parsedDSN.FetchSize, err = strconv.ParseInt(fetchSize, 10, 64)
+		if err != nil || parsedDSN.FetchSize <= 0 {
+			return nil, fmt.Errorf("invalid fetchSize %q: it has to be a number of rows", fetchSize)
+		}
+	}
+	if maxSize := query.Get("maxSize"); maxSize != "" {
+		size, err := strconv.ParseUint(maxSize, 10, 32)
+		if err != nil || size == 0 {
+			return nil, fmt.Errorf("invalid maxSize %q: it has to be a number of bytes, up to %d", maxSize, uint32(math.MaxUint32))
+		}
+		parsedDSN.MaxSize = uint32(size)
+	}
 
 	// Collect all other query parameters as Hive configuration properties
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
-			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" {
+			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
+			key == "fetchSize" || key == "maxSize" {
 			continue
 		}
 		if len(values) > 0 {

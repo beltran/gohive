@@ -112,6 +112,16 @@ func newConnectConfiguration() *connectConfiguration {
 	}
 }
 
+// setSizes keeps the default of the ones that aren't set
+func (c *connectConfiguration) setSizes(fetchSize int64, maxSize uint32) {
+	if fetchSize > 0 {
+		c.FetchSize = fetchSize
+	}
+	if maxSize > 0 {
+		c.MaxSize = maxSize
+	}
+}
+
 // hiveError represents an error surfaced from Hive. We attach the specific Error code along with the usual message.
 type hiveError struct {
 	error

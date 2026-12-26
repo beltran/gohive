@@ -39,6 +39,7 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 	config.TransportMode = dsn.TransportMode
 	config.Service = dsn.Service
 	config.HiveConfiguration = dsn.HiveConfiguration
+	config.setSizes(dsn.FetchSize, dsn.MaxSize)
 	if dsn.HTTPPath != "" {
 		config.HTTPPath = dsn.HTTPPath
 	}

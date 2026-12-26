@@ -18,6 +18,7 @@ type MetastoreConnectConfiguration struct {
 	TransportMode string
 	Username      string
 	Password      string
+	MaxSize       uint32 // Maximum size in bytes of a message, 16384000 by default. NOSASL doesn't have one
 }
 
 func NewMetastoreConnectConfiguration() *MetastoreConnectConfiguration {
@@ -37,6 +38,11 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 		return nil, fmt.Errorf("unrecognized transport mode %q", configuration.TransportMode)
 	}
 
+	maxSize := configuration.MaxSize
+	if maxSize == 0 {
+		maxSize = defaultMaxLength
+	}
+
 	socket := thrift.NewTSocketConf(joinHostPort(host, port), nil)
 	if err = socket.Open(); err != nil {
 		return nil, err
@@ -51,7 +57,7 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 	switch auth {
 	case "KERBEROS":
 		saslConfiguration := map[string]string{"service": "hive", "javax.security.sasl.qop": auth, "javax.security.sasl.server.authentication": "true"}
-		transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, defaultMaxLength)
+		transport, err = NewTSaslTransport(socket, host, "GSSAPI", saslConfiguration, maxSize)
 	case "NONE":
 		var username, password string
 		username, password, err = fillCredentials(&configuration.Username, &configuration.Password)
@@ -59,7 +65,7 @@ func ConnectToMetastore(host string, port int, auth string, configuration *Metas
 			return nil, err
 		}
 		saslConfiguration := map[string]string{"username": username, "password": password}
-		transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, defaultMaxLength)
+		transport, err = NewTSaslTransport(socket, host, "PLAIN", saslConfiguration, maxSize)
 	case "NOSASL":
 		transport = thrift.NewTBufferedTransport(socket, 4096)
 	default:

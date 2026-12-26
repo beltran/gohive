@@ -30,6 +30,7 @@ type fakeHive struct {
 	statusCalls    int
 	metadataCalls  int
 	fetchCalls     int
+	fetchSize      int64 // The one of the last request
 	asyncCalls     int
 	cancelCalls    int
 
@@ -197,6 +198,7 @@ func (f *fakeHive) FetchResults(ctx context.Context, req *hiveserver.TFetchResul
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.fetchCalls++
+	f.fetchSize = req.MaxRows
 	if f.onFetch != nil {
 		return f.onFetch(f.fetchCalls), nil
 	}
@@ -291,7 +293,6 @@ func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 }
 
 func (f *fakeHive) serve(listener net.Listener) {
-	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -300,17 +301,31 @@ func (f *fakeHive) serve(listener net.Listener) {
 			}
 			go func() {
 				defer conn.Close()
-				transport := thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096)
-				protocol := thrift.NewTBinaryProtocolConf(transport, nil)
-				for {
-					// It isn't ok if the request can't be read. If the method returned an error it has been sent to the client.
-					if ok, _ := processor.Process(context.Background(), protocol, protocol); !ok {
-						return
-					}
-				}
+				f.reply(thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096))
 			}()
 		}
 	}()
+}
+
+// serveBinarySASL serves connections in binary mode with auth=NONE.
+func (f *fakeHive) serveBinarySASL(t *testing.T) *trackingListener {
+	t.Helper()
+	return serveSASL(t, func(conn net.Conn) {
+		writeSASL(conn, COMPLETE, "")
+		f.reply(thrift.NewTFramedTransportConf(thrift.NewTSocketFromConnConf(conn, nil), nil))
+	})
+}
+
+// reply replies to the requests until the client closes the connection.
+func (f *fakeHive) reply(transport thrift.TTransport) {
+	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
+	protocol := thrift.NewTBinaryProtocolConf(transport, nil)
+	for {
+		// It isn't ok if the request can't be read. If the method returned an error it has been sent to the client.
+		if ok, _ := processor.Process(context.Background(), protocol, protocol); !ok {
+			return
+		}
+	}
 }
 
 func (f *fakeHive) beforeRequest(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {

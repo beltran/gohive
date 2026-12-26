@@ -237,7 +237,8 @@ func (p *TSaslTransport) readFrameHeader() (uint32, error) {
 		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf("Incorrect frame size (%d)", size))
 	}
 	if size > p.maxLength {
-		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf("Frame size is bigger than allowed, set configuration.MaxLength (%d)", size))
+		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf(
+			"The server sent a message of %d bytes and the maximum is %d. Set a bigger MaxSize (maxSize in the DSN), or a smaller FetchSize (fetchSize) to get fewer rows in each message", size, p.maxLength))
 	}
 	return size, nil
 }

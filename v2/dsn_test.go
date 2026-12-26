@@ -90,6 +90,24 @@ func TestParseDSN_Valid(t *testing.T) {
 	}
 }
 
+func TestParseDSN_Sizes(t *testing.T) {
+	dsn, err := ParseDSN("hive://host:10000/db?fetchSize=5000&maxSize=4294967295&hive.exec.parallel=true")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dsn.FetchSize != 5000 || dsn.MaxSize != 4294967295 {
+		t.Errorf("got fetchSize %d and maxSize %d", dsn.FetchSize, dsn.MaxSize)
+	}
+	if len(dsn.HiveConfiguration) != 1 {
+		t.Errorf("only the Hive properties should be sent to the server: %v", dsn.HiveConfiguration)
+	}
+	for _, params := range []string{"fetchSize=0", "fetchSize=-1", "fetchSize=many", "maxSize=0", "maxSize=-1", "maxSize=16MB", "maxSize=4294967296"} {
+		if _, err := ParseDSN("hive://host:10000/db?" + params); err == nil {
+			t.Errorf("expected an error with %s", params)
+		}
+	}
+}
+
 func TestParseDSN_Invalid(t *testing.T) {
 	tests := []struct {
 		name string

@@ -1242,6 +1242,102 @@ func TestPing(t *testing.T) {
 	}
 }
 
+// --- Sizes ---
+
+func TestFetchSize(t *testing.T) {
+	hive := &fakeHive{}
+	listener := hive.serveBinary(t, "127.0.0.1:0")
+	config := Config{Host: "127.0.0.1", Port: listener.port(), Auth: "NOSASL"}
+	withFetchSize := config
+	withFetchSize.FetchSize = 5000
+	for name, tc := range map[string]struct {
+		db       *sql.DB
+		expected int64
+	}{
+		"dsn":            {openDB(t, binaryDSN(listener)+"&fetchSize=5000"), 5000},
+		"dsn default":    {openDB(t, binaryDSN(listener)), 1000},
+		"config":         {OpenDB(withFetchSize), 5000},
+		"config default": {OpenDB(config), 1000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer tc.db.Close()
+			rows, err := tc.db.Query("SELECT * FROM t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+			}
+			if err := rows.Err(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() {
+				if hive.fetchSize != tc.expected {
+					t.Errorf("%d rows were requested, want %d", hive.fetchSize, tc.expected)
+				}
+			})
+		})
+	}
+}
+
+func TestMaxSize(t *testing.T) {
+	const rows = 10000 // About 40 KB
+	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp { return intRows(false, make([]int32, rows)...) }}
+	port := hive.serveBinarySASL(t).port()
+	dsn := "hive://127.0.0.1:" + strconv.Itoa(port) + "/default?auth=NONE"
+	config := func(maxSize uint32) *sql.DB { return OpenDB(Config{Host: "127.0.0.1", Port: port, MaxSize: maxSize}) }
+	for name, tc := range map[string]struct {
+		db   *sql.DB
+		fits bool
+	}{
+		"dsn too small":    {openDB(t, dsn+"&maxSize=30000"), false},
+		"dsn":              {openDB(t, dsn+"&maxSize=50000"), true},
+		"dsn default":      {openDB(t, dsn), true},
+		"config too small": {config(30000), false},
+		"config":           {config(50000), true},
+		"config default":   {config(0), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer tc.db.Close()
+			// It can be used again after failing
+			for i := 0; i < 2; i++ {
+				result, err := tc.db.Query("SELECT * FROM t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				n := 0
+				for ; n < rows && result.Next(); n++ {
+				}
+				err = result.Err()
+				result.Close()
+				if tc.fits && (err != nil || n != rows) {
+					t.Errorf("read %d rows, error: %v", n, err)
+				}
+				if !tc.fits && (err == nil || !strings.Contains(err.Error(), "maxSize")) {
+					t.Errorf("the error should say how to change the maximum: %v", err)
+				}
+			}
+		})
+	}
+	t.Run("metastore", func(t *testing.T) {
+		// The reply says that it has 20000 bytes
+		port := serveSASL(t, func(conn net.Conn) {
+			writeSASL(conn, COMPLETE, "")
+			binary.Write(conn, binary.BigEndian, uint32(20000))
+			io.Copy(io.Discard, conn)
+		}).port()
+		client, err := ConnectToMetastore("127.0.0.1", port, "NONE", &MetastoreConnectConfiguration{TransportMode: "binary", MaxSize: 10000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		within(t, 3*time.Second, func() {
+			if _, err := client.Client.GetAllDatabases(context.Background()); err == nil || !strings.Contains(err.Error(), "MaxSize") {
+				t.Errorf("the error should say how to change the maximum: %v", err)
+			}
+		})
+	})
+}
+
 // --- TLS ---
 
 // Thrift accepts old versions unless the configuration says otherwise, and there are servers that need them.
