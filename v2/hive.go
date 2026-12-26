@@ -62,6 +62,8 @@ type connection struct {
 	closed              bool
 	mu                  sync.Mutex // Mutex to protect connection operations
 	clientMu            sync.Mutex // Mutex to protect client operations
+	// How long to wait, after a context ends, for the replies that are needed to clean up in the server
+	gracePeriod time.Duration
 }
 
 // connectConfiguration is the configuration for the connection
@@ -428,6 +430,8 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		}
 	}
 
+	// While connecting it's not needed: if the context ends the session is closed, with everything in it
+	conn.gracePeriod = closeSessionTimeout
 	return conn, nil
 }
 
@@ -564,11 +568,23 @@ func canEnd(ctx context.Context) bool {
 	return ctx.Done() != nil
 }
 
+// withGracePeriod returns a context that ends some time after ctx does, for the requests that ctx shouldn't
+// interrupt. stop has to be called when the request finishes. It doesn't cancel the context, that could close
+// an http connection that can be reused.
+func withGracePeriod(ctx context.Context, period time.Duration) (extended context.Context, stop func() bool) {
+	extended, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	return extended, context.AfterFunc(ctx, func() { time.AfterFunc(period, cancel) })
+}
+
 // executeSync sends a query to hive for execution with a context. The server replies when the query is
 // finished, except if the context can end. Then it replies as soon as the query starts and the caller has
-// to wait for it, because the context is ignored while waiting for a reply.
+// to wait for it. The context doesn't interrupt the request: the reply has the handle that is needed to
+// cancel the query, without it the query would run until the end.
 func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.resetState(ctx)
+	if c.Err = ctx.Err(); c.Err != nil {
+		return
+	}
 
 	c.state = _RUNNING
 	executeReq := hiveserver.NewTExecuteStatementReq()
@@ -578,9 +594,14 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	executeReq.RunAsync = canEnd(ctx)
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
-	responseExecute, c.Err = c.conn.client.ExecuteStatement(ctx, executeReq)
+	requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
+	responseExecute, c.Err = c.conn.client.ExecuteStatement(requestCtx, executeReq)
+	stop()
 	c.conn.clientMu.Unlock()
 
+	if c.Err != nil && requestCtx.Err() != nil {
+		c.Err = ctx.Err()
+	}
 	if c.Err != nil {
 		if strings.Contains(c.Err.Error(), "context deadline exceeded") {
 			c.state = _CONTEXT_DONE
@@ -1201,6 +1222,11 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 			}
 			c.response = responseFetch
 
+			if safeStatus(responseFetch.GetStatus()).GetStatusCode() == hiveserver.TStatusCode_STILL_EXECUTING_STATUS {
+				// Impala sends it, without results, if the query needs more time
+				time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
+				continue
+			}
 			if !success(safeStatus(responseFetch.GetStatus())) {
 				rowsAvailable <- newStatusError("Error fetching the results", responseFetch.GetStatus())
 				return
@@ -1230,14 +1256,14 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 		// Wait for goroutine to finish
 		case <-rowsAvailable:
 		}
-		err = errors.New("Context is done")
+		err = ctx.Err()
 	}
 
 	if err != nil {
 		return err
 	}
 
-	if len(c.queue) < n {
+	if c.state != _FINISHED && len(c.queue) < n {
 		return errors.Errorf("Only %d rows where received", len(c.queue))
 	}
 	return nil
@@ -1280,14 +1306,11 @@ func (c *cursor) resetState(ctx context.Context) error {
 		closeRequest := hiveserver.NewTCloseOperationReq()
 		closeRequest.OperationHandle = c.operationHandle
 
-		if ctx.Err() != nil {
-			// The operation has to be closed also when the context is over
-			var stop context.CancelFunc
-			ctx, stop = context.WithTimeout(context.WithoutCancel(ctx), closeSessionTimeout)
-			defer stop()
-		}
+		// The operation has to be closed also when the context is over
+		requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
+		defer stop()
 		c.conn.clientMu.Lock()
-		responseClose, err := c.conn.client.CloseOperation(ctx, closeRequest)
+		responseClose, err := c.conn.client.CloseOperation(requestCtx, closeRequest)
 		c.conn.clientMu.Unlock()
 		c.operationHandle = nil
 		if err != nil {
@@ -1307,7 +1330,12 @@ func (c *cursor) parseResults(response *hiveserver.TFetchResultsResp) (err error
 	}
 	c.queue = response.Results.GetColumns()
 	c.columnIndex = 0
-	c.totalRows, err = getTotalRows(c.queue)
+	c.totalRows = 0
+	// Spark doesn't send any columns if the statement doesn't return anything, like a CREATE TABLE. If there
+	// are rows without columns it's still an error, they are in an old format that isn't supported.
+	if len(c.queue) > 0 || len(response.Results.Rows) > 0 {
+		c.totalRows, err = getTotalRows(c.queue)
+	}
 	c.newData = c.totalRows > 0
 	if !c.newData && !response.GetHasMoreRows() {
 		c.state = _FINISHED

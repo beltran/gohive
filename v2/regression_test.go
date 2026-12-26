@@ -178,24 +178,13 @@ func TestQueryStopsWhenContextEnds(t *testing.T) {
 			for _, expected := range []error{context.DeadlineExceeded, context.Canceled} {
 				t.Run(transport+"/"+name+"/"+expected.Error(), func(t *testing.T) {
 					hive := &fakeHive{}
-					var dsn string
-					if transport == "binary" {
-						dsn = binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))
-					} else {
-						dsn = httpDSN(hive.serveHTTP(t, nil))
-					}
-					db := openDB(t, dsn)
+					db := openDB(t, hive.serveDSN(t, transport))
 					if err := db.Ping(); err != nil {
 						t.Fatal(err)
 					}
 					hive.read(func() { hive.queryTime = 3 * time.Second })
 
-					ctx, cancel := context.WithCancel(context.Background())
-					if expected == context.DeadlineExceeded {
-						ctx, cancel = context.WithTimeout(context.Background(), 300*time.Millisecond)
-					} else {
-						time.AfterFunc(300*time.Millisecond, cancel)
-					}
+					ctx, cancel := endingContext(expected, 300*time.Millisecond)
 					defer cancel()
 
 					start := time.Now()
@@ -220,6 +209,136 @@ func TestQueryStopsWhenContextEnds(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The driver needs the reply to the statement to be able to cancel it. If it doesn't wait for it, Hive runs a
+// statement that failed for the program, and an INSERT writes its rows.
+func TestContextEndsWhileCompiling(t *testing.T) {
+	for _, transport := range []string{"binary", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			hive := &fakeHive{}
+			db := openDB(t, hive.serveDSN(t, transport))
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() { hive.compileTime, hive.queryTime = 400*time.Millisecond, 3*time.Second })
+
+			ctx, cancel := endingContext(context.DeadlineExceeded, 100*time.Millisecond)
+			defer cancel()
+			start := time.Now()
+			if _, err := db.ExecContext(ctx, "INSERT INTO t VALUES (1)"); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+			}
+			if elapsed := time.Since(start); elapsed > 2*time.Second {
+				t.Errorf("it returned after %s, it should only wait for Hive to compile", elapsed)
+			}
+			hive.read(func() {
+				if hive.cancelCalls != 1 || hive.openOperations != 0 {
+					t.Errorf("the statement should be cancelled and closed in the server, cancelled=%d open=%d",
+						hive.cancelCalls, hive.openOperations)
+				}
+			})
+		})
+	}
+}
+
+// connectHTTP is for what can't be tested through database/sql.
+func connectHTTP(t *testing.T, hive *fakeHive) *connection {
+	t.Helper()
+	configuration := newConnectConfiguration()
+	configuration.TransportMode = "http"
+	conn, err := connect(context.Background(), "127.0.0.1", hive.serveHTTP(t, nil).port(), "NONE", configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.close() })
+	return conn
+}
+
+func TestContextEndsBeforeTheStatementIsSent(t *testing.T) {
+	hive := &fakeHive{}
+	cursor := connectHTTP(t, hive).cursor()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	cursor.exec(ctx, "INSERT INTO t VALUES (1)")
+	if !errors.Is(cursor.error(), context.Canceled) {
+		t.Errorf("got error %v, want %v", cursor.error(), context.Canceled)
+	}
+	hive.read(func() {
+		if len(hive.statements) != 0 {
+			t.Errorf("nothing should be sent to the server, it got %q", hive.statements)
+		}
+	})
+}
+
+func TestContextEndsAndTheServerDoesNotReply(t *testing.T) {
+	hive := &fakeHive{}
+	conn := connectHTTP(t, hive)
+	conn.gracePeriod = 100 * time.Millisecond
+	hive.read(func() { hive.compileTime = 1500 * time.Millisecond })
+	ctx, cancel := endingContext(context.DeadlineExceeded, 100*time.Millisecond)
+	defer cancel()
+	within(t, time.Second, func() {
+		cursor := conn.cursor()
+		cursor.exec(ctx, "SELECT * FROM t")
+		if !errors.Is(cursor.error(), context.DeadlineExceeded) {
+			t.Errorf("got error %v, want %v", cursor.error(), context.DeadlineExceeded)
+		}
+	})
+}
+
+// endsWhenChecked is a context that ends right after the driver checks that it hasn't ended.
+type endsWhenChecked struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c endsWhenChecked) Err() error {
+	defer c.cancel()
+	return c.Context.Err()
+}
+
+func TestContextEndsWhileClosing(t *testing.T) {
+	hive := &fakeHive{}
+	cursor := connectHTTP(t, hive).cursor()
+	cursor.exec(context.Background(), "SELECT * FROM t")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cursor.close(endsWhenChecked{ctx, cancel})
+	hive.read(func() {
+		if hive.openOperations != 0 {
+			t.Errorf("%d operations were left open in the server", hive.openOperations)
+		}
+	})
+}
+
+func TestContextEndsWhileFetching(t *testing.T) {
+	for _, transport := range []string{"binary", "http"} {
+		for _, expected := range []error{context.DeadlineExceeded, context.Canceled} {
+			t.Run(transport+"/"+expected.Error(), func(t *testing.T) {
+				hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+					time.Sleep(300 * time.Millisecond)
+					return intRows(false, 1)
+				}}
+				db := openDB(t, hive.serveDSN(t, transport))
+				if err := db.Ping(); err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := endingContext(expected, 100*time.Millisecond)
+				defer cancel()
+				rows, err := db.QueryContext(ctx, "SELECT * FROM t")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				for rows.Next() {
+				}
+				if !errors.Is(rows.Err(), expected) {
+					t.Errorf("got error %v, want %v", rows.Err(), expected)
+				}
+			})
 		}
 	}
 }
@@ -471,6 +590,83 @@ func TestEmptyBatchIsNotTheEnd(t *testing.T) {
 	}
 }
 
+func stillExecuting() *hiveserver.TFetchResultsResp {
+	hasMore := true
+	status := &hiveserver.TStatus{StatusCode: hiveserver.TStatusCode_STILL_EXECUTING_STATUS}
+	return &hiveserver.TFetchResultsResp{Status: status, HasMoreRows: &hasMore}
+}
+
+// Impala replies like this, without results, if there aren't rows after FETCH_ROWS_TIMEOUT_MS. That's 10 seconds
+// by default, so it happens with any query that takes longer.
+func TestFetchWhileStillExecuting(t *testing.T) {
+	t.Run("until there are rows", func(t *testing.T) {
+		hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+			switch call {
+			case 1, 2, 4:
+				return stillExecuting()
+			case 3:
+				return intRows(true, 1, 2)
+			case 5:
+				return intRows(true, 3)
+			}
+			return intRows(false)
+		}}
+		rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT id FROM t")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		count := 0
+		for rows.Next() {
+			count++
+		}
+		if rows.Err() != nil || count != 3 {
+			t.Errorf("expected 3 rows, got %d, error: %v", count, rows.Err())
+		}
+	})
+	t.Run("until the context ends", func(t *testing.T) {
+		hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp { return stillExecuting() }}
+		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+		ctx, cancel := endingContext(context.DeadlineExceeded, 300*time.Millisecond)
+		defer cancel()
+		within(t, 2*time.Second, func() {
+			var id int
+			if err := db.QueryRowContext(ctx, "SELECT id FROM t").Scan(&id); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+			}
+		})
+	})
+}
+
+// Spark says that all the statements have a result set. The one of a CREATE TABLE doesn't have any columns.
+func TestResultSetWithoutColumns(t *testing.T) {
+	query := func(t *testing.T, results *hiveserver.TRowSet) error {
+		hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+			return &hiveserver.TFetchResultsResp{Status: okStatus(), Results: results}
+		}}
+		rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("CREATE TABLE t (id INT)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if rows.Next() {
+			t.Error("there shouldn't be any rows")
+		}
+		return rows.Err()
+	}
+	t.Run("empty", func(t *testing.T) {
+		if err := query(t, &hiveserver.TRowSet{Rows: []*hiveserver.TRow{}, Columns: []*hiveserver.TColumn{}}); err != nil {
+			t.Errorf("a statement that doesn't return anything isn't an error: %v", err)
+		}
+	})
+	// Only the format with columns is supported, the rows of the other one can't be lost without an error
+	t.Run("with rows", func(t *testing.T) {
+		if err := query(t, &hiveserver.TRowSet{Rows: []*hiveserver.TRow{{ColVals: []*hiveserver.TColumnValue{}}}}); err == nil {
+			t.Error("there are rows that weren't returned, it should be an error")
+		}
+	})
+}
+
 // The JDBC driver also checks both the reply to the statement and its status.
 func TestResultSetIsKnownWhenTheStatementFinishes(t *testing.T) {
 	hasResultSet := true
@@ -561,6 +757,23 @@ func TestConnectHonorsContext(t *testing.T) {
 			})
 		})
 	}
+}
+
+// There's no need to wait for the reply to the USE, because the session is closed.
+func TestContextEndsWhileSelectingTheDatabase(t *testing.T) {
+	hive := &fakeHive{compileTime: 1500 * time.Millisecond}
+	db := openDB(t, hive.serveDSN(t, "http"))
+	ctx, cancel := endingContext(context.DeadlineExceeded, 100*time.Millisecond)
+	defer cancel()
+	within(t, time.Second, func() {
+		if err := db.PingContext(ctx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+		}
+	})
+	eventually(t, "the session to be closed", func() (closed bool) {
+		hive.read(func() { closed = hive.closedSessions == 1 })
+		return
+	})
 }
 
 // The context passed to connect belongs to the first query, the connection goes
