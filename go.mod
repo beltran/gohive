@@ -1,11 +1,9 @@
 module github.com/beltran/gohive
 
-go 1.23.0
-
-toolchain go1.23.6
+go 1.25.0
 
 require (
-	github.com/apache/thrift v0.22.0
+	github.com/apache/thrift v0.24.0
 	github.com/beltran/gosasl v1.0.0
 	github.com/go-zookeeper/zk v1.0.4
 	github.com/pkg/errors v0.9.1
