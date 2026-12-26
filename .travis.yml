@@ -34,4 +34,4 @@ script:
   - set -e
   - go fmt ./...
   - bash ./scripts/integration.sh
-  - $GOPATH/bin/goveralls -coverprofile=coverage.out -service=travis-ci
+  - $GOPATH/bin/goveralls -coverprofile=coverage.out -service=travis-pro
