@@ -43,6 +43,7 @@ type fakeHive struct {
 	onRequest func(name string)
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
+	onInfo        func() (*hiveserver.TGetInfoResp, error)
 	onExecute     func(statement string, resp *hiveserver.TExecuteStatementResp)
 	onStatus      func(call int) *hiveserver.TGetOperationStatusResp
 	onFetch       func(call int) *hiveserver.TFetchResultsResp
@@ -95,6 +96,18 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 	defer f.mu.Unlock()
 	f.closedSessions++
 	return &hiveserver.TCloseSessionResp{Status: okStatus()}, nil
+}
+
+func (f *fakeHive) GetInfo(ctx context.Context, req *hiveserver.TGetInfoReq) (*hiveserver.TGetInfoResp, error) {
+	if f.onInfo != nil {
+		return f.onInfo()
+	}
+	return infoWithStatus(okStatus()), nil
+}
+
+func infoWithStatus(status *hiveserver.TStatus) *hiveserver.TGetInfoResp {
+	name := "Fake Hive"
+	return &hiveserver.TGetInfoResp{Status: status, InfoValue: &hiveserver.TGetInfoValue{StringValue: &name}}
 }
 
 func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecuteStatementReq) (*hiveserver.TExecuteStatementResp, error) {
@@ -206,6 +219,7 @@ type trackingListener struct {
 	mu       sync.Mutex
 	accepted int
 	open     int
+	conns    []net.Conn
 }
 
 type trackedConn struct {
@@ -223,7 +237,20 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 	defer l.mu.Unlock()
 	l.accepted++
 	l.open++
-	return &trackedConn{Conn: conn, listener: l}, nil
+	tracked := &trackedConn{Conn: conn, listener: l}
+	l.conns = append(l.conns, tracked)
+	return tracked, nil
+}
+
+// closeConnections closes the ones that have been accepted, like a server that restarts.
+func (l *trackingListener) closeConnections() {
+	l.mu.Lock()
+	conns := l.conns
+	l.conns = nil
+	l.mu.Unlock()
+	for _, conn := range conns {
+		conn.Close()
+	}
 }
 
 func (c *trackedConn) Close() error {
@@ -259,6 +286,11 @@ func (l *trackingListener) port() int {
 func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, address)
+	f.serve(listener)
+	return listener
+}
+
+func (f *fakeHive) serve(listener net.Listener) {
 	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
 	go func() {
 		for {
@@ -271,14 +303,14 @@ func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 				transport := thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096)
 				protocol := thrift.NewTBinaryProtocolConf(transport, nil)
 				for {
-					if ok, err := processor.Process(context.Background(), protocol, protocol); !ok || err != nil {
+					// It isn't ok if the request can't be read. If the method returned an error it has been sent to the client.
+					if ok, _ := processor.Process(context.Background(), protocol, protocol); !ok {
 						return
 					}
 				}
 			}()
 		}
 	}()
-	return listener
 }
 
 func (f *fakeHive) beforeRequest(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {
