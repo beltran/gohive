@@ -35,7 +35,9 @@ type fakeHive struct {
 
 	// How long the queries take. Like in Hive, a request that isn't async waits for the query.
 	queryTime time.Duration
-	started   time.Time
+	// How long the statements take to compile. Hive doesn't reply until then, not even if the request is async.
+	compileTime time.Duration
+	started     time.Time
 
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
@@ -94,9 +96,14 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 }
 
 func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecuteStatementReq) (*hiveserver.TExecuteStatementResp, error) {
-	if queryTime := f.currentQueryTime(); !req.RunAsync {
-		time.Sleep(queryTime)
-	}
+	var wait time.Duration
+	f.read(func() {
+		wait = f.compileTime
+		if !req.RunAsync {
+			wait += f.queryTime
+		}
+	})
+	time.Sleep(wait)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started = time.Now()
@@ -326,7 +333,21 @@ func httpDSN(listener *trackingListener) string {
 	return "hive://user:pass@127.0.0.1:" + strconv.Itoa(listener.port()) + "/default?auth=NONE&transport=http"
 }
 
-func (f *fakeHive) currentQueryTime() (queryTime time.Duration) {
-	f.read(func() { queryTime = f.queryTime })
-	return
+// serveDSN starts the server in a transport mode, and returns the DSN to connect to it.
+func (f *fakeHive) serveDSN(t *testing.T, transport string) string {
+	t.Helper()
+	if transport == "http" {
+		return httpDSN(f.serveHTTP(t, nil))
+	}
+	return binaryDSN(f.serveBinary(t, "127.0.0.1:0"))
+}
+
+// endingContext returns a context that ends after a while with the given error.
+func endingContext(err error, after time.Duration) (context.Context, context.CancelFunc) {
+	if err == context.DeadlineExceeded {
+		return context.WithTimeout(context.Background(), after)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(after, cancel)
+	return ctx, cancel
 }
