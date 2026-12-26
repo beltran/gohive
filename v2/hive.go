@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os/user"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -439,7 +440,7 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	if configuration.Database != "" {
 		cursor := conn.cursor()
 		defer cursor.close(ctx)
-		cursor.exec(ctx, "USE "+configuration.Database)
+		cursor.exec(ctx, "USE "+quoteDatabase(configuration.Database))
 		if cursor.Err != nil {
 			return nil, cursor.Err
 		}
@@ -448,6 +449,17 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	// While connecting it's not needed: if the context ends the session is closed, with everything in it
 	conn.gracePeriod = closeSessionTimeout
 	return conn, nil
+}
+
+var plainName = regexp.MustCompile("^[0-9A-Za-z_]+$")
+
+// quoteDatabase quotes a name that could be a keyword, like user, or start with a digit. The ones with other
+// characters aren't changed, they can be already quoted or have a catalog.
+func quoteDatabase(name string) string {
+	if plainName.MatchString(name) {
+		return "`" + name + "`"
+	}
+	return name
 }
 
 type cookieDedupTransport struct {

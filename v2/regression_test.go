@@ -820,6 +820,32 @@ func TestConnectHonorsContext(t *testing.T) {
 	}
 }
 
+func TestDatabaseIsQuoted(t *testing.T) {
+	for database, expected := range map[string]string{
+		"default":    "USE `default`",
+		"user":       "USE `user`",
+		"2024_sales": "USE `2024_sales`",
+		"`my-db`":    "USE `my-db`",
+		"catalog.db": "USE catalog.db",
+		"`cat`.`db`": "USE `cat`.`db`",
+		"":           "",
+	} {
+		t.Run(database, func(t *testing.T) {
+			hive := &fakeHive{}
+			db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL", Database: database})
+			defer db.Close()
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			hive.read(func() {
+				if statements := strings.Join(hive.statements, "; "); statements != expected {
+					t.Errorf("got %q, want %q", statements, expected)
+				}
+			})
+		})
+	}
+}
+
 // There's no need to wait for the reply to the USE, because the session is closed.
 func TestContextEndsWhileSelectingTheDatabase(t *testing.T) {
 	hive := &fakeHive{compileTime: 1500 * time.Millisecond}
