@@ -20,10 +20,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
+	"github.com/beltran/gohive/v2/hive_metastore"
 	"github.com/beltran/gohive/v2/hiveserver"
 )
 
@@ -1553,6 +1555,99 @@ func TestMetastoreFillsCredentials(t *testing.T) {
 	if configuration.Username == "" || configuration.Password != "x" {
 		t.Errorf("the configuration should have the default credentials: %q %q", configuration.Username, configuration.Password)
 	}
+}
+
+// --- Metastore ---
+
+// slowMetastore takes some time to reply. Only this method is implemented, any other panics.
+type slowMetastore struct {
+	hive_metastore.ThriftHiveMetastore
+	delay time.Duration
+}
+
+func (m *slowMetastore) GetAllDatabases(ctx context.Context) ([]string, error) {
+	time.Sleep(m.delay)
+	return []string{"default"}, nil
+}
+
+func TestMetastoreHonorsContext(t *testing.T) {
+	// connectTo returns a client that waits for gracePeriod after a context ends
+	connectTo := func(t *testing.T, delay, gracePeriod time.Duration) (*trackingListener, *HiveMetastoreClient) {
+		processor := hive_metastore.NewThriftHiveMetastoreProcessor(&slowMetastore{delay: delay})
+		listener := serveSASL(t, func(conn net.Conn) { replySASL(processor, conn) })
+		client, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(client.Close)
+		client.Client.Client_().(*metastoreCaller).conn.gracePeriod = gracePeriod
+		return listener, client
+	}
+	closed := func(t *testing.T, listener *trackingListener) {
+		t.Helper()
+		eventually(t, "the connection to be closed", func() bool {
+			_, open := listener.counts()
+			return open == 0
+		})
+	}
+
+	t.Run("the server doesn't reply while connecting", func(t *testing.T) {
+		listener := serveSASL(t, func(conn net.Conn) { io.Copy(io.Discard, conn) })
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() {
+			client, err := ConnectToMetastoreContext(ctx, "127.0.0.1", listener.port(), "NONE", nil)
+			if client != nil || !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got client %v and error %v, want %v", client, err, context.DeadlineExceeded)
+			}
+		})
+		closed(t, listener)
+	})
+	t.Run("the server rejects the client", func(t *testing.T) {
+		listener := serveSASL(t, func(conn net.Conn) {
+			writeSASL(conn, BAD, "wrong password")
+			io.Copy(io.Discard, conn)
+		})
+		if _, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil); err == nil {
+			t.Error("expected an error")
+		}
+		closed(t, listener)
+	})
+	t.Run("the server doesn't reply to a request", func(t *testing.T) {
+		listener, client := connectTo(t, time.Second, 100*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() {
+			if _, err := client.Client.GetAllDatabases(ctx); !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+			}
+			if _, err := client.Client.GetAllDatabases(context.Background()); err == nil {
+				t.Error("the connection should be closed, the reply could be the one of the previous request")
+			}
+		})
+		closed(t, listener)
+	})
+	// Contexts were ignored before, so there can be programs that use one that has ended
+	t.Run("the server replies after the context ends", func(t *testing.T) {
+		_, client := connectTo(t, 200*time.Millisecond, closeSessionTimeout)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		for i := 0; i < 2; i++ {
+			databases, err := client.Client.GetAllDatabases(ctx)
+			if err != nil || len(databases) != 1 {
+				t.Errorf("got %v, error: %v", databases, err)
+			}
+		}
+	})
+	t.Run("the server can't be reached", func(t *testing.T) {
+		listener := newTrackingListener(t, "127.0.0.1:0")
+		listener.Close()
+		_, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil)
+		var exception thrift.TTransportException
+		if !errors.As(err, &exception) || exception.TypeId() != thrift.NOT_OPEN || !errors.Is(err, syscall.ECONNREFUSED) {
+			t.Errorf("the error should be like the one of thrift: %v", err)
+		}
+	})
 }
 
 // digestResponse is what the server sends to prove that it also knows the password, see RFC 2831.

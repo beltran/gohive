@@ -270,6 +270,8 @@ The thrift client is directly exposed, so the API exposed by the Hive metastore 
     connection.Close()
 ```
 
+If the context of a request ends, the metastore has 10 more seconds to reply. After that the request returns the error of the context and the connection is closed, so another one has to be opened. `ConnectToMetastoreContext` is like `ConnectToMetastore` with a context for connecting.
+
 ## Running tests
 Tests can be run with:
 ```

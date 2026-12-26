@@ -301,7 +301,7 @@ func (f *fakeHive) serve(listener net.Listener) {
 			}
 			go func() {
 				defer conn.Close()
-				f.reply(thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096))
+				reply(f.processor(), thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096))
 			}()
 		}
 	}()
@@ -310,15 +310,21 @@ func (f *fakeHive) serve(listener net.Listener) {
 // serveBinarySASL serves connections in binary mode with auth=NONE.
 func (f *fakeHive) serveBinarySASL(t *testing.T) *trackingListener {
 	t.Helper()
-	return serveSASL(t, func(conn net.Conn) {
-		writeSASL(conn, COMPLETE, "")
-		f.reply(thrift.NewTFramedTransportConf(thrift.NewTSocketFromConnConf(conn, nil), nil))
-	})
+	return serveSASL(t, func(conn net.Conn) { replySASL(f.processor(), conn) })
+}
+
+func (f *fakeHive) processor() thrift.TProcessor {
+	return thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
+}
+
+// replySASL ends the negotiation of a client that uses PLAIN and replies to its requests.
+func replySASL(processor thrift.TProcessor, conn net.Conn) {
+	writeSASL(conn, COMPLETE, "")
+	reply(processor, thrift.NewTFramedTransportConf(thrift.NewTSocketFromConnConf(conn, nil), nil))
 }
 
 // reply replies to the requests until the client closes the connection.
-func (f *fakeHive) reply(transport thrift.TTransport) {
-	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
+func reply(processor thrift.TProcessor, transport thrift.TTransport) {
 	protocol := thrift.NewTBinaryProtocolConf(transport, nil)
 	for {
 		// It isn't ok if the request can't be read. If the method returned an error it has been sent to the client.
