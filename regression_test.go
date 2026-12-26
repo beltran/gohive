@@ -199,6 +199,74 @@ func TestEmptyBatchIsNotTheEnd(t *testing.T) {
 	}
 }
 
+// Impala replies like this, without results, if there aren't rows after FETCH_ROWS_TIMEOUT_MS. That's 10 seconds
+// by default, so it happens when fetching from an async statement that takes longer.
+func stillExecuting() *hiveserver.TFetchResultsResp {
+	hasMore := true
+	status := &hiveserver.TStatus{StatusCode: hiveserver.TStatusCode_STILL_EXECUTING_STATUS}
+	return &hiveserver.TFetchResultsResp{Status: status, HasMoreRows: &hasMore}
+}
+
+func TestFetchWhileStillExecuting(t *testing.T) {
+	t.Run("until there are rows", func(t *testing.T) {
+		hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+			switch call {
+			case 1, 2, 4:
+				return stillExecuting()
+			case 3:
+				return intRows(true, 1, 2)
+			case 5:
+				return intRows(true, 3)
+			}
+			return intRows(false)
+		}}
+		cursor := hive.serveBinary(t, "127.0.0.1:0").cursor(t)
+		cursor.Execute(background, "SELECT id FROM t", true)
+		var ids []int32
+		for cursor.HasMore(background) && cursor.Err == nil {
+			var id int32
+			cursor.FetchOne(background, &id)
+			ids = append(ids, id)
+		}
+		if cursor.Err != nil || !reflect.DeepEqual(ids, []int32{1, 2, 3}) {
+			t.Errorf("expected 3 rows, got %v, error: %v", ids, cursor.Err)
+		}
+	})
+	t.Run("until the context ends", func(t *testing.T) {
+		hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp { return stillExecuting() }}
+		cursor := hive.serveBinary(t, "127.0.0.1:0").cursor(t)
+		cursor.Execute(background, "SELECT id FROM t", true)
+		ctx, cancel := context.WithTimeout(background, 50*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() { cursor.FetchOne(ctx) })
+		if !errors.Is(cursor.Err, context.DeadlineExceeded) {
+			t.Errorf("expected the error of the context, got: %v", cursor.Err)
+		}
+	})
+}
+
+// Spark says that all the statements have a result set. The one of a CREATE TABLE doesn't have any columns.
+func TestResultSetWithoutColumns(t *testing.T) {
+	execute := func(t *testing.T, results *hiveserver.TRowSet) *Cursor {
+		hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+			return &hiveserver.TFetchResultsResp{Status: okStatus(), Results: results}
+		}}
+		return hive.serveBinary(t, "127.0.0.1:0").execute(t, "CREATE TABLE t (id INT)")
+	}
+	t.Run("empty", func(t *testing.T) {
+		cursor := execute(t, &hiveserver.TRowSet{Rows: []*hiveserver.TRow{}, Columns: []*hiveserver.TColumn{}})
+		if cursor.HasMore(background) || cursor.Err != nil {
+			t.Errorf("a statement that doesn't return anything isn't an error: %v", cursor.Err)
+		}
+	})
+	// Only the format with columns is supported, the rows of the other one can't be lost without an error
+	t.Run("with rows", func(t *testing.T) {
+		cursor := execute(t, &hiveserver.TRowSet{Rows: []*hiveserver.TRow{{ColVals: []*hiveserver.TColumnValue{}}}})
+		cursor.HasMore(background)
+		expectError(t, cursor.Err)
+	})
+}
+
 // ConnectConfiguration can be created without NewConnectConfiguration
 func TestDefaultsOfConfiguration(t *testing.T) {
 	for name, configuration := range map[string]*ConnectConfiguration{

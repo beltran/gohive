@@ -629,7 +629,6 @@ const _RUNNING = 0
 const _FINISHED = 1
 const _NONE = 2
 const _CONTEXT_DONE = 3
-const _ERROR = 4
 const _ASYNC_ENDED = 5
 
 // Cursor is used for fetching the rows after a query.
@@ -1309,6 +1308,11 @@ func (c *Cursor) fetchRows() error {
 	responseFetch, err := c.client.FetchResults(context.Background(), fetchRequest)
 	if err != nil {
 		return err
+	}
+	if safeStatus(responseFetch.GetStatus()).GetStatusCode() == hiveserver.TStatusCode_STILL_EXECUTING_STATUS {
+		// Impala sends it, without results, if the query needs more time
+		c.queue, c.columnIndex, c.totalRows = nil, 0, 0
+		return nil
 	}
 	if !success(safeStatus(responseFetch.GetStatus())) {
 		return newStatusError("Error fetching the results", responseFetch.GetStatus())
