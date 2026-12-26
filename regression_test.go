@@ -176,6 +176,90 @@ func TestResultSetIsKnownAfterExecuting(t *testing.T) {
 	}
 }
 
+// The same, but the program asks for the rows without waiting for the statement
+func TestResultSetIsNotKnownYet(t *testing.T) {
+	withResultSet := func(state hiveserver.TOperationState, hasResultSet bool) *hiveserver.TGetOperationStatusResp {
+		resp := operationInState(state)
+		resp.HasResultSet = &hasResultSet
+		return resp
+	}
+	// The third time that the driver asks for the status the reply is the last one
+	execute := func(t *testing.T, last *hiveserver.TGetOperationStatusResp) (*fakeHive, *Cursor) {
+		hive := &fakeHive{onExecute: noResultSet, onStatus: func(call int) *hiveserver.TGetOperationStatusResp {
+			if call < 3 {
+				return withResultSet(hiveserver.TOperationState_RUNNING_STATE, false)
+			}
+			return last
+		}}
+		cursor := hive.serveBinary(t, "127.0.0.1:0").cursor(t)
+		cursor.Execute(background, "SELECT id FROM t", true)
+		if cursor.Err != nil {
+			t.Fatal(cursor.Err)
+		}
+		return hive, cursor
+	}
+
+	t.Run("it returns rows", func(t *testing.T) {
+		_, cursor := execute(t, withResultSet(hiveserver.TOperationState_FINISHED_STATE, true))
+		var ids []int32
+		for cursor.HasMore(background) && cursor.Err == nil {
+			var id int32
+			cursor.FetchOne(background, &id)
+			ids = append(ids, id)
+		}
+		if cursor.Err != nil || !reflect.DeepEqual(ids, []int32{1, 2}) {
+			t.Errorf("expected 2 rows, got %v, error: %v", ids, cursor.Err)
+		}
+	})
+	t.Run("it doesn't return rows", func(t *testing.T) {
+		hive, cursor := execute(t, withResultSet(hiveserver.TOperationState_FINISHED_STATE, false))
+		for i := 0; i < 2; i++ {
+			if cursor.HasMore(background) || cursor.Err != nil {
+				t.Errorf("there are no rows to read, error: %v", cursor.Err)
+			}
+		}
+		hive.read(func() {
+			if hive.statusCalls != 3 || hive.fetchCalls != 0 {
+				t.Errorf("once it finishes there's nothing to ask, status=%d fetch=%d", hive.statusCalls, hive.fetchCalls)
+			}
+		})
+	})
+	t.Run("it fails", func(t *testing.T) {
+		message := "Table not found"
+		failed := withResultSet(hiveserver.TOperationState_ERROR_STATE, false)
+		failed.ErrorMessage = &message
+		_, cursor := execute(t, failed)
+		if !cursor.HasMore(background) {
+			t.Error("HasMore should return true if there's an error")
+		}
+		expectError(t, cursor.Err, message)
+		cursor.FetchOne(background)
+		expectError(t, cursor.Err, message)
+	})
+	t.Run("the context ends", func(t *testing.T) {
+		hive, cursor := execute(t, withResultSet(hiveserver.TOperationState_RUNNING_STATE, false))
+		ctx, cancel := context.WithTimeout(background, 50*time.Millisecond)
+		defer cancel()
+		within(t, 3*time.Second, func() {
+			if !cursor.HasMore(ctx) || !errors.Is(cursor.Err, context.DeadlineExceeded) {
+				t.Errorf("expected the error of the context, got: %v", cursor.Err)
+			}
+		})
+		if cursor.FetchOne(ctx); !errors.Is(cursor.Err, context.DeadlineExceeded) {
+			t.Errorf("expected the error of the context, got: %v", cursor.Err)
+		}
+		hive.read(func() {
+			hive.onStatus = func(int) *hiveserver.TGetOperationStatusResp {
+				return withResultSet(hiveserver.TOperationState_FINISHED_STATE, true)
+			}
+		})
+		var id int32
+		if cursor.FetchOne(background, &id); cursor.Err != nil || id != 1 {
+			t.Errorf("the rows can still be read with another context, got %d, error: %v", id, cursor.Err)
+		}
+	})
+}
+
 func TestEmptyBatchIsNotTheEnd(t *testing.T) {
 	hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
 		switch call {

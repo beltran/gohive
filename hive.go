@@ -645,6 +645,7 @@ type Cursor struct {
 	Err             error
 	description     [][]string
 	hasResultSet    bool
+	mayHaveRows     bool  // The server said that there isn't a result set, but the statement hasn't finished
 	cancelled       bool  // With Cancel
 	executeErr      error // Why there isn't an operation
 	fetchErr        error // Error fetching rows that FetchOne and RowMap haven't returned yet
@@ -760,6 +761,8 @@ func (c *Cursor) Execute(ctx context.Context, query string, async bool) {
 		}
 
 		c.state = _ASYNC_ENDED
+	} else {
+		c.mayHaveRows = c.operationHandle != nil && !c.hasResultSet
 	}
 }
 
@@ -826,6 +829,9 @@ func (c *Cursor) Poll(getProgress bool) (status *hiveserver.TGetOperationStatusR
 	// If the server compiles the statements asynchronously it doesn't know this when they are executed
 	if responsePoll.GetHasResultSet() {
 		c.hasResultSet = true
+	}
+	if !isRunning(responsePoll) {
+		c.mayHaveRows = false
 	}
 	return responsePoll
 }
@@ -1258,11 +1264,17 @@ func (c *Cursor) Description() [][]string {
 
 // HasMore returns whether more rows can be fetched from the server. It also returns true if there's an
 // error fetching them, it's in Err and the next FetchOne or RowMap returns it too.
+// If the server hasn't said that an async statement returns rows, it waits until the statement finishes to know it.
 func (c *Cursor) HasMore(ctx context.Context) bool {
 	c.Err = nil
 	c.fetchErr = nil
 	if c.totalRows != c.columnIndex {
 		return true
+	}
+	if c.mayHaveRows {
+		if c.Err = c.waitForResultSet(ctx); c.Err != nil {
+			return true
+		}
 	}
 	if c.state == _FINISHED || (c.operationHandle != nil && !c.hasResultSet) {
 		return false
@@ -1275,6 +1287,19 @@ func (c *Cursor) HasMore(ctx context.Context) bool {
 
 func (c *Cursor) Error() error {
 	return c.Err
+}
+
+// waitForResultSet waits until the statement finishes. With hive.server2.async.exec.async.compile=true Hive replies
+// before compiling it, and says that there isn't a result set. It doesn't say when it has been compiled.
+func (c *Cursor) waitForResultSet(ctx context.Context) error {
+	for ctx.Err() == nil {
+		if c.Finished() {
+			c.fetchErr = c.Err
+			return c.Err
+		}
+		c.waitPollInterval(ctx)
+	}
+	return contextError{"Context is done", ctx.Err()}
 }
 
 // pollUntilData fetches until there are rows, or until the server says that there won't be more
@@ -1362,6 +1387,7 @@ func (c *Cursor) resetState() error {
 	c.description = nil
 	c.newData = false
 	c.hasResultSet = false
+	c.mayHaveRows = false
 	c.cancelled = false
 	c.executeErr = nil
 	c.fetchErr = nil
