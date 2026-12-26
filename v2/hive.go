@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"database/sql/driver"
@@ -62,8 +63,11 @@ type connection struct {
 	closed              bool
 	mu                  sync.Mutex // Mutex to protect connection operations
 	clientMu            sync.Mutex // Mutex to protect client operations
-	// How long to wait, after a context ends, for the replies that are needed to clean up in the server
+	// How long to wait, after a context ends, for the replies that are needed to clean up in the server.
+	// In binary mode for all of them, see requestContext.
 	gracePeriod time.Duration
+	// The socket was closed because the server didn't reply to a request in time. Only in binary mode.
+	aborted atomic.Bool
 }
 
 // connectConfiguration is the configuration for the connection
@@ -403,6 +407,9 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		}
 	}
 	conn.client = hiveserver.NewTCLIServiceClientFactory(conn.transport, thrift.NewTBinaryProtocolFactoryDefault())
+	if conn.netConn != nil {
+		conn.client = hiveserver.NewTCLIServiceClient(&abortableClient{TClient: conn.client.Client_(), conn: conn})
+	}
 
 	openSession := hiveserver.NewTOpenSessionReq()
 	openSession.ClientProtocol = hiveserver.TProtocolVersion_HIVE_CLI_SERVICE_PROTOCOL_V6
@@ -636,9 +643,11 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 	for {
 		statusRequest := hiveserver.NewTGetOperationStatusReq()
 		statusRequest.OperationHandle = c.operationHandle
+		requestCtx, stop := c.conn.requestContext(ctx)
 		c.conn.clientMu.Lock()
-		response, err := c.conn.client.GetOperationStatus(ctx, statusRequest)
+		response, err := c.conn.client.GetOperationStatus(requestCtx, statusRequest)
 		c.conn.clientMu.Unlock()
+		stop()
 		if err != nil {
 			if ctx.Err() != nil {
 				c.cancel()
@@ -1146,11 +1155,16 @@ func (c *cursor) description(ctx context.Context) [][]string {
 
 	metaRequest := hiveserver.NewTGetResultSetMetadataReq()
 	metaRequest.OperationHandle = c.operationHandle
+	requestCtx, stop := c.conn.requestContext(ctx)
 	c.conn.clientMu.Lock()
-	metaResponse, err := c.conn.client.GetResultSetMetadata(ctx, metaRequest)
+	metaResponse, err := c.conn.client.GetResultSetMetadata(requestCtx, metaRequest)
 	c.conn.clientMu.Unlock()
+	stop()
 	if err != nil {
 		c.Err = err
+		if requestCtx.Err() != nil {
+			c.Err = ctx.Err()
+		}
 		return nil
 	}
 	if !success(safeStatus(metaResponse.GetStatus())) {
@@ -1212,10 +1226,12 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 			fetchRequest := hiveserver.NewTFetchResultsReq()
 			fetchRequest.OperationHandle = c.operationHandle
 			fetchRequest.Orientation = hiveserver.TFetchOrientation_FETCH_NEXT
+			requestCtx, stop := c.conn.requestContext(ctx)
 			c.conn.clientMu.Lock()
 			fetchRequest.MaxRows = c.conn.configuration.FetchSize
-			responseFetch, err := c.conn.client.FetchResults(ctx, fetchRequest)
+			responseFetch, err := c.conn.client.FetchResults(requestCtx, fetchRequest)
 			c.conn.clientMu.Unlock()
+			stop()
 			if err != nil {
 				rowsAvailable <- err
 				return
@@ -1406,6 +1422,32 @@ func (c *connection) abortWhenDone(ctx context.Context) (stop func() bool) {
 			c.netConn.Close()
 		}
 	})
+}
+
+// abortableClient interrupts the requests in binary mode when their context ends. The connection can't be used
+// after that: if the reply arrived later it would be read as the one of the next request.
+type abortableClient struct {
+	thrift.TClient
+	conn *connection
+}
+
+func (c *abortableClient) Call(ctx context.Context, method string, args, result thrift.TStruct) (thrift.ResponseMeta, error) {
+	stop := c.conn.abortWhenDone(ctx)
+	meta, err := c.TClient.Call(ctx, method, args, result)
+	if !stop() {
+		c.conn.aborted.Store(true)
+	}
+	return meta, err
+}
+
+// requestContext returns the context for a request whose reply isn't needed if ctx ends. In http mode it's ctx. In
+// binary mode interrupting a request breaks the connection, so first the server has some time to reply.
+// stop has to be called when the request finishes.
+func (c *connection) requestContext(ctx context.Context) (requestCtx context.Context, stop func() bool) {
+	if c.netConn == nil {
+		return ctx, func() bool { return true }
+	}
+	return withGracePeriod(ctx, c.gracePeriod)
 }
 
 // close closes the session and releases the resources of the connection

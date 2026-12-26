@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -207,6 +208,11 @@ func TestQueryStopsWhenContextEnds(t *testing.T) {
 					if _, err := db.Exec("INSERT INTO t VALUES (2)"); err != nil {
 						t.Error(err)
 					}
+					hive.read(func() {
+						if hive.openSessions != 1 {
+							t.Errorf("the connection wasn't reused, %d sessions were opened", hive.openSessions)
+						}
+					})
 				})
 			}
 		}
@@ -287,6 +293,59 @@ func TestContextEndsAndTheServerDoesNotReply(t *testing.T) {
 			t.Errorf("got error %v, want %v", cursor.error(), context.DeadlineExceeded)
 		}
 	})
+}
+
+// In binary mode the only way of not waiting for a reply is closing the socket, so the connection can't be reused.
+func TestServerStopsReplying(t *testing.T) {
+	for request, expected := range map[string]error{
+		"ExecuteStatement":     context.Canceled,
+		"GetOperationStatus":   context.Canceled,
+		"GetResultSetMetadata": context.Canceled,
+		"FetchResults":         context.Canceled,
+		"CloseOperation":       nil, // All the rows have been read
+	} {
+		t.Run(request, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var hangs atomic.Bool
+			end := make(chan struct{})
+			t.Cleanup(func() { close(end) })
+			hive := &fakeHive{onRequest: func(name string) {
+				if name == request && hangs.Load() {
+					cancel()
+					<-end
+				}
+			}}
+			db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+			conn, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			conn.Raw(func(driverConn any) error {
+				driverConn.(*sqlConnection).conn.gracePeriod = 100 * time.Millisecond
+				return nil
+			})
+			conn.Close()
+
+			hangs.Store(true)
+			within(t, 3*time.Second, func() {
+				rows, err := db.QueryContext(ctx, "SELECT * FROM t")
+				if err == nil {
+					for rows.Next() {
+					}
+					err = rows.Err()
+				}
+				if !errors.Is(err, expected) {
+					t.Errorf("got error %v, want %v", err, expected)
+				}
+			})
+
+			hangs.Store(false)
+			if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+				t.Errorf("the next statement should use a new connection: %v", err)
+			}
+		})
+	}
 }
 
 // endsWhenChecked is a context that ends right after the driver checks that it hasn't ended.

@@ -39,6 +39,8 @@ type fakeHive struct {
 	compileTime time.Duration
 	started     time.Time
 
+	// Called with the name of each request in binary mode, before processing it. It can block.
+	onRequest func(name string)
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
 	onExecute     func(statement string, resp *hiveserver.TExecuteStatementResp)
@@ -257,7 +259,7 @@ func (l *trackingListener) port() int {
 func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, address)
-	processor := hiveserver.NewTCLIServiceProcessor(f)
+	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), f.beforeRequest)
 	go func() {
 		for {
 			conn, err := listener.Accept()
@@ -277,6 +279,15 @@ func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 		}
 	}()
 	return listener
+}
+
+func (f *fakeHive) beforeRequest(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {
+	return thrift.WrappedTProcessorFunction{Wrapped: func(ctx context.Context, seqID int32, in, out thrift.TProtocol) (bool, thrift.TException) {
+		if f.onRequest != nil {
+			f.onRequest(name)
+		}
+		return next.Process(ctx, seqID, in, out)
+	}}
 }
 
 // serveHTTP serves HTTP mode. inspect, if set, is called with every request.

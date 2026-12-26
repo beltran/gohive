@@ -90,6 +90,7 @@ type sqlConnection struct {
 var (
 	_ driver.ExecerContext  = (*sqlConnection)(nil)
 	_ driver.QueryerContext = (*sqlConnection)(nil)
+	_ driver.Validator      = (*sqlConnection)(nil)
 )
 
 func namedValues(args []driver.Value) []driver.NamedValue {
@@ -105,6 +106,11 @@ func namedValues(args []driver.Value) []driver.NamedValue {
 // connection as no longer in use.
 func (c *sqlConnection) Close() error {
 	return c.conn.close()
+}
+
+// IsValid implements driver.Validator. If it returns false database/sql closes the connection instead of reusing it.
+func (c *sqlConnection) IsValid() bool {
+	return !c.conn.aborted.Load()
 }
 
 // Begin starts and returns a new transaction.
