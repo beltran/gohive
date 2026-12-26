@@ -37,6 +37,16 @@ type TSaslTransport struct {
 	OpeningContext context.Context
 }
 
+// newGSSAPIMechanism returns an error, instead of panicking, if there isn't support for Kerberos
+func newGSSAPIMechanism(service string) (mechanism *gosasl.GSSAPIMechanism, err error) {
+	defer func() {
+		if reason := recover(); reason != nil {
+			err = errors.Errorf("%v", reason)
+		}
+	}()
+	return gosasl.NewGSSAPIMechanism(service)
+}
+
 // NewTSaslTransport return a TSaslTransport
 func NewTSaslTransport(trans thrift.TTransport, host string, mechanismName string, configuration map[string]string, maxLength uint32) (*TSaslTransport, error) {
 	var mechanism gosasl.Mechanism
@@ -44,14 +54,14 @@ func NewTSaslTransport(trans thrift.TTransport, host string, mechanismName strin
 		mechanism = gosasl.NewPlainMechanism(configuration["username"], configuration["password"])
 	} else if mechanismName == "GSSAPI" {
 		var err error
-		mechanism, err = gosasl.NewGSSAPIMechanism(configuration["service"])
+		mechanism, err = newGSSAPIMechanism(configuration["service"])
 		if err != nil {
 			return nil, err
 		}
 	} else if mechanismName == "DIGEST-MD5" {
 		mechanism = gosasl.NewDigestMD5Mechanism(configuration["service"], configuration["username"], configuration["password"])
 	} else {
-		panic("Mechanism not supported")
+		return nil, errors.Errorf("Mechanism %q not supported", mechanismName)
 	}
 	client := gosasl.NewSaslClient(host, mechanism)
 	return &TSaslTransport{
@@ -91,14 +101,25 @@ func (p *TSaslTransport) Open() (err error) {
 	}
 
 	for true {
-		status, challenge := p.recvSaslMsg(p.OpeningContext)
+		status, challenge, err := p.recvSaslMsg(p.OpeningContext)
+		if err != nil {
+			return err
+		}
 		if status == OK {
 			proccessed, err = p.saslClient.Step(challenge)
 			if err != nil {
-				return
+				return err
 			}
-			p.sendSaslMsg(p.OpeningContext, OK, proccessed)
+			if err = p.sendSaslMsg(p.OpeningContext, OK, proccessed); err != nil {
+				return err
+			}
 		} else if status == COMPLETE {
+			if !p.saslClient.Complete() && len(challenge) > 0 {
+				// The last challenge can be in the same message, it is with DIGEST-MD5
+				if _, err = p.saslClient.Step(challenge); err != nil {
+					return err
+				}
+			}
 			if !p.saslClient.Complete() {
 				return thrift.NewTTransportException(thrift.NOT_OPEN, "The server erroneously indicated that SASL negotiation was complete")
 			}
@@ -134,25 +155,34 @@ func (p *TSaslTransport) sendSaslMsg(ctx context.Context, status uint8, body []b
 	return nil
 }
 
-func (p *TSaslTransport) recvSaslMsg(ctx context.Context) (int8, []byte) {
+func (p *TSaslTransport) recvSaslMsg(ctx context.Context) (int8, []byte, error) {
 	header := make([]byte, 5)
 	_, err := io.ReadFull(p.tp, header)
 	if err != nil {
-		return ERROR, nil
+		return ERROR, nil, saslReadError(err)
 	}
 
 	status := int8(header[0])
 	length := binary.BigEndian.Uint32(header[1:])
 
+	if length > DEFAULT_MAX_LENGTH {
+		// Reading it would take a lot of memory or block, there isn't really a message
+		return ERROR, nil, thrift.NewTTransportExceptionFromError(errors.Errorf(
+			"Bad SASL negotiation, the server may not be using SASL. It sent %q", header))
+	}
 	if length > 0 {
 		payload := make([]byte, length)
 		_, err = io.ReadFull(p.tp, payload)
 		if err != nil {
-			return ERROR, nil
+			return ERROR, nil, saslReadError(err)
 		}
-		return status, payload
+		return status, payload, nil
 	}
-	return status, nil
+	return status, nil, nil
+}
+
+func saslReadError(err error) error {
+	return thrift.NewTTransportExceptionFromError(errors.WithMessage(err, "Bad SASL negotiation, error reading from the server"))
 }
 
 func (p *TSaslTransport) Read(buf []byte) (l int, err error) {
@@ -207,7 +237,7 @@ func (p *TSaslTransport) readFrameHeader() (uint32, error) {
 		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf("Incorrect frame size (%d)", size))
 	}
 	if size > p.maxLength {
-		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf("Frame size is bigger than allowed, set configuration.MaxLength (%d)", size))
+		return 0, thrift.NewTTransportException(thrift.UNKNOWN_TRANSPORT_EXCEPTION, fmt.Sprintf("Frame size is bigger than allowed, set configuration.MaxSize (%d)", size))
 	}
 	return size, nil
 }
