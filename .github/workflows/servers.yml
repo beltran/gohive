@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        server: [hive, spark 3.5.10-scala, spark 4.3.0-scala]
+        server: [hive, spark 3.5.10-scala, spark 4.3.0-scala, impala 4.5.3]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:

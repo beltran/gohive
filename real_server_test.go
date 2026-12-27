@@ -1,6 +1,6 @@
 package gohive
 
-// Tests that have to pass with every server, Hive and Spark. To run them:
+// Tests that have to pass with every server: Hive, Spark and Impala. To run them:
 //   bash scripts/servers.sh spark
 
 import (
@@ -50,13 +50,29 @@ func openRealServer(t *testing.T, change func(*ConnectConfiguration)) *Cursor {
 	return cursor
 }
 
+// impalaOptions makes Impala check after each row if the query was cancelled, and reply without rows after 100 ms if
+// there aren't any yet, instead of 10 seconds.
+func impalaOptions(configuration *ConnectConfiguration) {
+	if os.Getenv("SERVER") == "impala" {
+		configuration.HiveConfiguration = map[string]string{"BATCH_SIZE": "1", "FETCH_ROWS_TIMEOUT_MS": "100"}
+	}
+}
+
 // slow is an expression that takes a while, so a statement with it isn't ready immediately.
 func slow(duration time.Duration) string {
+	if os.Getenv("SERVER") == "impala" {
+		return fmt.Sprintf("sleep(%d)", duration.Milliseconds())
+	}
 	return fmt.Sprintf("reflect('java.lang.Thread', 'sleep', CAST(%d AS BIGINT))", duration.Milliseconds())
 }
 
 // slowQuery returns one row.
 func slowQuery(duration time.Duration) string {
+	if os.Getenv("SERVER") == "impala" {
+		// It can only cancel between groups of rows, so one long sleep would have to end
+		rows := strings.Repeat(", (1)", int(duration/(100*time.Millisecond))-1)
+		return "SELECT count(sleep(100)) FROM (VALUES (1)" + rows + ") t"
+	}
 	return "SELECT count(a) FROM (SELECT " + slow(duration) + " AS a) t"
 }
 
@@ -168,7 +184,7 @@ func TestRealServerExecWaits(t *testing.T) {
 	expectCount(t, cursor, table, 1)
 }
 
-// Each server replies something different to these statements.
+// Each server replies something different to these statements. Impala even returns a row.
 func TestRealServerStatementsWithoutRows(t *testing.T) {
 	cursor := openRealServer(t, nil)
 	table := newTable(t, cursor)
@@ -193,12 +209,12 @@ func TestRealServerStatementsWithoutRows(t *testing.T) {
 }
 
 func TestRealServerSlowQuery(t *testing.T) {
-	cursor := openRealServer(t, nil)
+	cursor := openRealServer(t, impalaOptions)
 	for _, async := range []bool{false, true} {
 		start := time.Now()
 		cursor.Execute(background, slowQuery(2*time.Second), async)
-		if cursor.Err == nil && async {
-			cursor.WaitForCompletion(background) // Fetching before that is an error
+		if cursor.Err == nil && async && os.Getenv("SERVER") != "impala" {
+			cursor.WaitForCompletion(background) // Fetching before that is an error in the other servers
 		}
 		if cursor.Err != nil {
 			t.Fatal(cursor.Err)
@@ -213,7 +229,7 @@ func TestRealServerSlowQuery(t *testing.T) {
 }
 
 func TestRealServerContext(t *testing.T) {
-	cursor := openRealServer(t, nil)
+	cursor := openRealServer(t, impalaOptions)
 	ctx, cancel := context.WithTimeout(background, 2*time.Second)
 	defer cancel()
 	start := time.Now()
@@ -227,7 +243,7 @@ func TestRealServerContext(t *testing.T) {
 }
 
 func TestRealServerCancel(t *testing.T) {
-	cursor := openRealServer(t, nil)
+	cursor := openRealServer(t, impalaOptions)
 	cursor.Execute(background, slowQuery(time.Minute), true)
 	if cursor.Err != nil {
 		t.Fatal(cursor.Err)
@@ -263,5 +279,6 @@ func TestRealServerDatabase(t *testing.T) {
 	if cursor.FetchOne(background, &current); cursor.Err != nil || current != name {
 		t.Errorf("got %q, want %q, error: %v", current, name, cursor.Err)
 	}
+	mustExec(t, cursor, "USE default") // Impala doesn't drop the database that is being used
 	mustExec(t, cursor, "DROP DATABASE "+name)
 }
