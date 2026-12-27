@@ -114,16 +114,6 @@ func newConnectConfiguration() *connectConfiguration {
 	}
 }
 
-// setSizes keeps the default of the ones that aren't set
-func (c *connectConfiguration) setSizes(fetchSize int64, maxSize uint32) {
-	if fetchSize > 0 {
-		c.FetchSize = fetchSize
-	}
-	if maxSize > 0 {
-		c.MaxSize = maxSize
-	}
-}
-
 // HiveError is an error that the server replied to a request. errors.As finds it in the errors of the driver:
 //
 //	var hiveErr gohive.HiveError

@@ -32,31 +32,23 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		return nil, err
 	}
 
-	// Create configuration
-	config := newConnectConfiguration()
-	config.Username = dsn.Username
-	config.Password = dsn.Password
-	config.Database = dsn.Database
-	config.TransportMode = dsn.TransportMode
-	config.Service = dsn.Service
-	config.HiveConfiguration = dsn.HiveConfiguration
-	config.setSizes(dsn.FetchSize, dsn.MaxSize)
-	if dsn.HTTPPath != "" {
-		config.HTTPPath = dsn.HTTPPath
+	config, err := Config{
+		Username:          dsn.Username,
+		Password:          dsn.Password,
+		Database:          dsn.Database,
+		TransportMode:     dsn.TransportMode,
+		HTTPPath:          dsn.HTTPPath,
+		Service:           dsn.Service,
+		SSLCertFile:       dsn.SSLCertFile,
+		SSLKeyFile:        dsn.SSLKeyFile,
+		SSLInsecureSkip:   dsn.SSLInsecureSkip && (dsn.SSLCertFile != "" || dsn.SSLKeyFile != ""),
+		HiveConfiguration: dsn.HiveConfiguration,
+		FetchSize:         dsn.FetchSize,
+		MaxSize:           dsn.MaxSize,
+	}.connectConfiguration()
+	if err != nil {
+		return nil, err
 	}
-
-	// Configure SSL if paths are provided
-	if dsn.SSLCertFile != "" || dsn.SSLKeyFile != "" {
-		config.TLSConfig, err = Config{
-			SSLCertFile:     dsn.SSLCertFile,
-			SSLKeyFile:      dsn.SSLKeyFile,
-			SSLInsecureSkip: dsn.SSLInsecureSkip,
-		}.tlsConfig()
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return &connector{host: dsn.Host, port: dsn.Port, auth: dsn.Auth, config: config}, nil
 }
 

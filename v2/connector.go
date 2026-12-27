@@ -1,6 +1,7 @@
 package gohive
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -50,28 +51,10 @@ func OpenDB(cfg Config) *sql.DB {
 
 // Connect establishes a new connection using gohive v2.
 func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	connCfg := newConnectConfiguration()
-	connCfg.Username = c.cfg.Username
-	connCfg.Password = c.cfg.Password
-	connCfg.Database = c.cfg.Database
-	if c.cfg.TransportMode != "" {
-		connCfg.TransportMode = c.cfg.TransportMode
-	}
-	if c.cfg.HTTPPath != "" {
-		connCfg.HTTPPath = c.cfg.HTTPPath
-	}
-	connCfg.Service = c.cfg.Service
-	if connCfg.Service == "" {
-		connCfg.Service = "hive"
-	}
-	connCfg.HiveConfiguration = c.cfg.HiveConfiguration
-	connCfg.setSizes(c.cfg.FetchSize, c.cfg.MaxSize)
-
-	tlsConfig, err := c.cfg.tlsConfig()
+	connCfg, err := c.cfg.connectConfiguration()
 	if err != nil {
 		return nil, err
 	}
-	connCfg.TLSConfig = tlsConfig
 
 	auth := c.cfg.Auth
 	if auth == "" {
@@ -83,6 +66,26 @@ func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
 		return nil, fmt.Errorf("gohive connect: %w", err)
 	}
 	return &sqlConnection{conn: conn}, nil
+}
+
+// connectConfiguration returns the configuration with the default of the options that aren't set.
+func (cfg Config) connectConfiguration() (*connectConfiguration, error) {
+	connCfg := newConnectConfiguration()
+	connCfg.Username = cfg.Username
+	connCfg.Password = cfg.Password
+	connCfg.Database = cfg.Database
+	connCfg.HiveConfiguration = cfg.HiveConfiguration
+	connCfg.Service = cmp.Or(cfg.Service, "hive")
+	connCfg.TransportMode = cmp.Or(cfg.TransportMode, connCfg.TransportMode)
+	connCfg.HTTPPath = cmp.Or(cfg.HTTPPath, connCfg.HTTPPath)
+	if cfg.FetchSize > 0 {
+		connCfg.FetchSize = cfg.FetchSize
+	}
+	connCfg.MaxSize = cmp.Or(cfg.MaxSize, connCfg.MaxSize)
+
+	var err error
+	connCfg.TLSConfig, err = cfg.tlsConfig()
+	return connCfg, err
 }
 
 // tlsConfig returns the TLS configuration to use, nil if TLS isn't configured.
