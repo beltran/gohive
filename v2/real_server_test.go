@@ -179,6 +179,26 @@ func TestRealServerRows(t *testing.T) {
 	}
 }
 
+func TestRealServerRowsAffected(t *testing.T) {
+	db := openRealServer(t, nil)
+	var version string
+	if os.Getenv("SERVER") == "hive" {
+		if err := db.QueryRow("SELECT version()").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := db.Exec("INSERT INTO " + newTable(t, db) + " VALUES (1, 'a'), (2, 'b'), (3, NULL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := result.RowsAffected()
+	if !strings.HasPrefix(version, "4.") {
+		expectUnsupported(t, err, "how many rows were affected")
+	} else if err != nil || affected != 3 {
+		t.Errorf("got %d rows, want 3, error: %v", affected, err)
+	}
+}
+
 // Some servers reply before the statement has finished, and closing it then cancels it.
 func TestRealServerExecWaits(t *testing.T) {
 	db := openRealServer(t, nil)

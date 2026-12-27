@@ -547,6 +547,7 @@ type cursor struct {
 	newData         bool
 	Err             error
 	descriptionData [][]string
+	modifiedRows    *int64 // How many rows the statement has changed, nil if the server hasn't said it
 
 	// Caller is responsible for managing this channel
 	Logs chan<- []string
@@ -702,6 +703,7 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 			c.operationHandle.HasResultSet = true
 			c.state = _ASYNC_ENDED
 		}
+		c.modifiedRows = response.NumModifiedRows
 		if response.OperationState == nil {
 			return nil
 		}

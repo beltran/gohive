@@ -995,12 +995,13 @@ func TestNotSupportedByHive(t *testing.T) {
 		"exec with parameters":  func() error { _, err := db.Exec("INSERT INTO t VALUES (?)", 1); return err },
 		"query with parameters": func() error { _, err := db.Query("SELECT * FROM t WHERE id = ?", 1); return err },
 		"prepared statement":    func() error { _, err := db.Prepare("SELECT * FROM t"); return err },
-		"transaction":           func() error { _, err := db.Begin(); return err },
 	} {
 		if run() == nil {
 			t.Errorf("%s: expected an error", name)
 		}
 	}
+	_, err := db.Begin()
+	expectUnsupported(t, err, "transactions")
 	hive.read(func() {
 		if len(hive.statements) != 0 {
 			t.Errorf("nothing should be sent to the server, it got %q", hive.statements)
@@ -1011,30 +1012,53 @@ func TestNotSupportedByHive(t *testing.T) {
 	}
 }
 
+// expectUnsupported checks the error of something that can't be done with Hive. It used to be a driver.ErrSkip.
+func expectUnsupported(t *testing.T, err error, expected string) {
+	t.Helper()
+	expectError(t, err, expected)
+	if !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, driver.ErrSkip) || errors.Is(err, driver.ErrBadConn) {
+		t.Errorf("it should be an ErrUnsupported and an ErrSkip: %#v", err)
+	}
+}
+
 func TestRowsAffected(t *testing.T) {
-	count := 3.0
-	hive := &fakeHive{onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
-		resp.OperationHandle.HasResultSet = false
-		if strings.HasPrefix(statement, "INSERT") {
-			resp.OperationHandle.ModifiedRowCount = &count
+	three, zero, unknown, threeInHandle := int64(3), int64(0), int64(-1), 3.0
+	for name, test := range map[string]struct {
+		inStatus *int64
+		inHandle *float64
+		expected int64 // -1 if it should be an error
+	}{
+		"Hive 4":                      {&three, nil, 3},
+		"Hive 4, without any row":     {&zero, nil, 0},
+		"Hive 4, it doesn't know":     {&unknown, nil, -1},
+		"in the reply to the request": {nil, &threeInHandle, 3},
+		"other servers":               {nil, nil, -1},
+	} {
+		for _, ctx := range []context.Context{context.Background(), t.Context()} { // With the second one it's asynchronous
+			hive := &fakeHive{
+				onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
+					resp.OperationHandle.HasResultSet = false
+					resp.OperationHandle.ModifiedRowCount = test.inHandle
+				},
+				onStatus: func(call int) *hiveserver.TGetOperationStatusResp {
+					resp := operationInState(hiveserver.TOperationState_FINISHED_STATE)
+					resp.NumModifiedRows = test.inStatus
+					return resp
+				},
+			}
+			result, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).ExecContext(ctx, "INSERT INTO t SELECT * FROM t2")
+			if err != nil {
+				t.Fatal(err)
+			}
+			affected, err := result.RowsAffected()
+			if test.expected < 0 {
+				expectUnsupported(t, err, "how many rows were affected")
+			} else if err != nil || affected != test.expected {
+				t.Errorf("%s: got %d rows, error: %v", name, affected, err)
+			}
+			_, err = result.LastInsertId()
+			expectUnsupported(t, err, "ID of the last insert")
 		}
-	}}
-	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
-	result, err := db.Exec("INSERT INTO t VALUES (1), (2), (3)")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if affected, err := result.RowsAffected(); err != nil || affected != 3 {
-		t.Errorf("got %d rows, error: %v", affected, err)
-	}
-	if _, err := result.LastInsertId(); err == nil {
-		t.Error("Hive doesn't have it, it should be an error")
-	}
-	if result, err = db.Exec("CREATE TABLE t (id INT)"); err != nil {
-		t.Fatal(err)
-	}
-	if affected, err := result.RowsAffected(); err == nil {
-		t.Errorf("the server didn't say how many rows, but the result has %d", affected)
 	}
 }
 

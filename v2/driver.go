@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
 	"reflect"
@@ -137,7 +138,7 @@ func (c *sqlConnection) Begin() (driver.Tx, error) {
 
 // BeginTx starts and returns a new transaction.
 func (c *sqlConnection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	return nil, driver.ErrSkip
+	return nil, unsupportedError("transactions are not supported by Hive")
 }
 
 // Prepare returns a prepared statement, bound to this connection.
@@ -175,7 +176,12 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 			return nil, err
 		}
 	}
-	return &result{modifiedRowCount: cursor.operationHandle.ModifiedRowCount}, nil
+	modifiedRows := cursor.modifiedRows
+	if modifiedRows == nil && cursor.operationHandle.ModifiedRowCount != nil {
+		count := int64(*cursor.operationHandle.ModifiedRowCount)
+		modifiedRows = &count
+	}
+	return &result{modifiedRows: modifiedRows}, nil
 }
 
 // Query executes a query that may return rows.
@@ -205,23 +211,34 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 	return &rows{cursor: cursor, ctx: ctx, descriptionValid: false}, nil
 }
 
+// unsupportedError is for what can't be done with Hive. It's also a driver.ErrSkip, which is what was returned before.
+type unsupportedError string
+
+func (e unsupportedError) Error() string {
+	return string(e)
+}
+
+func (e unsupportedError) Is(target error) bool {
+	return target == driver.ErrSkip || target == errors.ErrUnsupported
+}
+
 // result implements driver.Result
 type result struct {
-	modifiedRowCount *float64
+	modifiedRows *int64
 }
 
-// LastInsertId returns the database's auto-generated ID
-// after, for example, an INSERT into a table with primary key.
+// LastInsertId always fails, Hive doesn't generate IDs.
 func (r *result) LastInsertId() (int64, error) {
-	return 0, driver.ErrSkip
+	return 0, unsupportedError("the ID of the last insert is not supported by Hive")
 }
 
-// RowsAffected returns the number of rows affected by the query.
+// RowsAffected returns the number of rows affected by the query. It fails if the server doesn't say how many, only
+// Hive 4 does.
 func (r *result) RowsAffected() (int64, error) {
-	if r.modifiedRowCount != nil {
-		return int64(*r.modifiedRowCount), nil
+	if r.modifiedRows == nil || *r.modifiedRows < 0 {
+		return 0, unsupportedError("the server didn't say how many rows were affected, only Hive 4 does")
 	}
-	return 0, driver.ErrSkip
+	return *r.modifiedRows, nil
 }
 
 // rows implements driver.Rows

@@ -156,6 +156,10 @@ db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/
 
 In `Config` (see [Programmatic Connection](#programmatic-connection-hiveconnector)) they are `FetchSize` and `MaxSize`.
 
+## What Hive doesn't have
+- `RowsAffected` only works with Hive 4. The other servers don't say how many rows a statement has changed, so it returns an error.
+- `Begin` and `LastInsertId` always return an error. Each statement is committed by itself, and Hive doesn't generate IDs.
+
 ## Errors
 When the server replies with an error, it can be read as a `HiveError`:
 ``` go
