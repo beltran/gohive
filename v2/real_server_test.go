@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"reflect"
@@ -196,6 +198,86 @@ func TestRealServerRowsAffected(t *testing.T) {
 		expectUnsupported(t, err, "how many rows were affected")
 	} else if err != nil || affected != 3 {
 		t.Errorf("got %d rows, want 3, error: %v", affected, err)
+	}
+}
+
+// All the values have to come back as they were sent.
+func TestRealServerParameters(t *testing.T) {
+	db := openRealServer(t, nil)
+	numbers := []any{int64(0), int64(5), int64(-1), int64(math.MaxInt64), int64(math.MinInt64),
+		0.1, -1.5, 0.30000000000000004, -0.43149576573887316, math.MaxFloat64, math.SmallestNonzeroFloat64}
+	if os.Getenv("SERVER") != "flink" { // It converts the constants to a type without infinities
+		numbers = append(numbers, math.Inf(1), math.Inf(-1))
+	}
+	pieces := []string{"'", `"`, "`", `\`, "$", "{env:PATH}", "*/", "/*", "--", ";", "?", "%", "_", "\n", "\r", "\t", "u0027", "047", "n", "0", " ", "a", "ñ", "你", "😀"}
+	random := rand.New(rand.NewPCG(1, 2)) // It generates the same ones each time
+	randomStrings := make([]any, 200)
+	for i := range randomStrings {
+		text := ""
+		for range random.IntN(10) {
+			text += pieces[random.IntN(len(pieces))]
+		}
+		randomStrings[i] = text
+	}
+	for name, values := range map[string][]any{
+		"strings": {"", "it's", `\`, `\'`, `"`, "`", "'; DROP TABLE t; --", "año 你好 😀", "tab\tline\nreturn\r.",
+			"${env:PATH} ${hiveconf:hive.version} ${system:user.name}", "$$ $a$", "*/ /* -- ?", `\u0027 \047 \n \% \_ \\`},
+		"random":   randomStrings,
+		"numbers":  numbers,
+		"booleans": {true, false},
+		"bytes":    {[]byte("\x00\xff'"), []byte("abc")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, pointers := make([]any, len(values)), make([]any, len(values))
+			for i := range got {
+				pointers[i] = &got[i]
+			}
+			if err := db.QueryRow("SELECT "+strings.Repeat("?, ", len(values)-1)+"?", values...).Scan(pointers...); err != nil {
+				t.Fatal(err)
+			}
+			for i, value := range values {
+				if text, ok := got[i].(string); ok && name == "bytes" {
+					got[i] = []byte(text) // In Impala it's a STRING
+				}
+				if !reflect.DeepEqual(got[i], value) {
+					t.Errorf("got %#v, want %#v", got[i], value)
+				}
+			}
+		})
+	}
+
+	var difference int
+	var null, day sql.NullString
+	var nan float64
+	date := time.Date(2026, 12, 27, 11, 20, 30, 123456000, time.FixedZone("", 3600))
+	err := db.QueryRow("SELECT 5-?, CAST(? AS STRING), ?, CAST(? AS STRING)", -1, nil, math.NaN(), date).Scan(&difference, &null, &nan, &day)
+	day.String = strings.TrimSuffix(day.String, "000") // Impala always writes the nanoseconds
+	if err != nil || difference != 6 || null.Valid || !math.IsNaN(nan) || day.String != "2026-12-27 10:20:30.123456" {
+		t.Errorf("got %d, %v, %v and %v, error: %v", difference, null, nan, day, err)
+	}
+}
+
+func TestRealServerPreparedStatement(t *testing.T) {
+	db := openRealServer(t, nil)
+	table := newTable(t, db)
+	insert, err := db.Prepare("INSERT INTO " + table + " VALUES (?, ?), (?, '?')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insert.Close()
+	if _, err := insert.Exec(-1, "it's", 2); err != nil {
+		t.Fatal(err)
+	}
+	query, err := db.Prepare("SELECT id FROM " + table + " WHERE name = ? -- it's ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer query.Close()
+	for name, expected := range map[string]int{"it's": -1, "?": 2} {
+		var id int
+		if err := query.QueryRow(name).Scan(&id); err != nil || id != expected {
+			t.Errorf("%s: got %d, want %d, error: %v", name, id, expected, err)
+		}
 	}
 }
 

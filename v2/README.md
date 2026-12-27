@@ -73,6 +73,22 @@ The special characters of the username and the password have to be percent-encod
 dsn := "hive://" + url.UserPassword("username", "p#ss%w/rd").String() + "@hs2.example.com:10000/default"
 ```
 
+## Parameters
+The values can go apart from the statement, with a `?` for each one:
+``` go
+rows, err := db.Query("SELECT name FROM users WHERE country = ? AND id IN (?, ?)", "it's quoted", 5, 7)
+```
+Use them for the data that comes from a user, instead of `fmt.Sprintf`. Hive's protocol doesn't have parameters, so the driver writes the values in the statement, escaped so that the server can only read them as values.
+
+- They are only for values, not for the names of tables or columns, nor for commands like `SET`.
+- The types are `bool`, integers, floats, `string`, `[]byte`, `time.Time`, `nil`, and any `driver.Valuer` that returns one of them.
+- `[]byte` is written as a BINARY and `time.Time` as a TIMESTAMP in UTC. If the server doesn't convert a value to the type of the column, use `CAST(? AS DECIMAL(10,2))`.
+- A `string` has to be UTF-8 text without NUL characters. For other data use `[]byte`.
+- A `?` in a string, a quoted name or a comment isn't a parameter. Statements with something that not all the servers read in the same way, like a comment inside of another, can't have parameters.
+- Named parameters, `sql.Named`, aren't supported.
+- `db.Prepare` works, but it isn't faster, because Hive doesn't prepare statements.
+- The server can write the statement in its logs, with the values.
+
 ## Supported connections
 ### Connect with SASL KERBEROS:
 ``` go

@@ -5,10 +5,10 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
-	"fmt"
 	"io"
 	"reflect"
 	"strings"
+	"time"
 )
 
 // Driver is the interface that must be implemented by a database driver.
@@ -95,6 +95,9 @@ var (
 	_ driver.Validator       = (*sqlConnection)(nil)
 	_ driver.SessionResetter = (*sqlConnection)(nil)
 	_ driver.Pinger          = (*sqlConnection)(nil)
+
+	_ driver.StmtExecContext  = (*sqlStatement)(nil)
+	_ driver.StmtQueryContext = (*sqlStatement)(nil)
 )
 
 func namedValues(args []driver.Value) []driver.NamedValue {
@@ -143,12 +146,53 @@ func (c *sqlConnection) BeginTx(ctx context.Context, opts driver.TxOptions) (dri
 
 // Prepare returns a prepared statement, bound to this connection.
 func (c *sqlConnection) Prepare(query string) (driver.Stmt, error) {
-	return nil, fmt.Errorf("prepared statements are not supported by Hive")
+	return &sqlStatement{conn: c, query: query}, nil
 }
 
 // PrepareContext returns a prepared statement, bound to this connection.
 func (c *sqlConnection) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	return nil, fmt.Errorf("prepared statements are not supported by Hive")
+	return c.Prepare(query)
+}
+
+// sqlStatement implements driver.Stmt. Hive doesn't prepare statements, so it only keeps the text.
+type sqlStatement struct {
+	conn  *sqlConnection
+	query string
+}
+
+// Close doesn't have anything to close.
+func (s *sqlStatement) Close() error {
+	return nil
+}
+
+// NumInput returns the number of parameters. With -1 database/sql doesn't check it, and executing it with parameters
+// returns the error.
+func (s *sqlStatement) NumInput() int {
+	parts, err := splitParameters(s.query)
+	if err != nil {
+		return -1
+	}
+	return len(parts) - 1
+}
+
+// Exec executes a statement that doesn't return rows.
+func (s *sqlStatement) Exec(args []driver.Value) (driver.Result, error) {
+	return s.conn.Exec(s.query, args)
+}
+
+// ExecContext executes a statement that doesn't return rows.
+func (s *sqlStatement) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return s.conn.ExecContext(ctx, s.query, args)
+}
+
+// Query executes a statement that may return rows.
+func (s *sqlStatement) Query(args []driver.Value) (driver.Rows, error) {
+	return s.conn.Query(s.query, args)
+}
+
+// QueryContext executes a statement that may return rows.
+func (s *sqlStatement) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.conn.QueryContext(ctx, s.query, args)
 }
 
 // Exec executes a query that doesn't return rows.
@@ -159,8 +203,9 @@ func (c *sqlConnection) Exec(query string, args []driver.Value) (driver.Result, 
 
 // ExecContext executes a query that doesn't return rows.
 func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if len(args) > 0 {
-		return nil, fmt.Errorf("query parameters are not supported by Hive")
+	query, err := interpolate(query, args, time.UTC)
+	if err != nil {
+		return nil, err
 	}
 
 	cursor := c.conn.cursor()
@@ -192,8 +237,9 @@ func (c *sqlConnection) Query(query string, args []driver.Value) (driver.Rows, e
 
 // QueryContext executes a query that may return rows.
 func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if len(args) > 0 {
-		return nil, fmt.Errorf("query parameters are not supported by Hive")
+	query, err := interpolate(query, args, time.UTC)
+	if err != nil {
+		return nil, err
 	}
 
 	cursor := c.conn.cursor()

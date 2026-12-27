@@ -988,18 +988,7 @@ func TestQueryWithoutResultSetFails(t *testing.T) {
 
 func TestNotSupportedByHive(t *testing.T) {
 	hive := &fakeHive{onExecute: noResultSet}
-	db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL"})
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	for name, run := range map[string]func() error{
-		"exec with parameters":  func() error { _, err := db.Exec("INSERT INTO t VALUES (?)", 1); return err },
-		"query with parameters": func() error { _, err := db.Query("SELECT * FROM t WHERE id = ?", 1); return err },
-		"prepared statement":    func() error { _, err := db.Prepare("SELECT * FROM t"); return err },
-	} {
-		if run() == nil {
-			t.Errorf("%s: expected an error", name)
-		}
-	}
+	db := hive.openWithoutDatabase(t)
 	_, err := db.Begin()
 	expectUnsupported(t, err, "transactions")
 	hive.read(func() {
@@ -1089,17 +1078,8 @@ func TestDriverWithoutDatabaseSQL(t *testing.T) {
 		t.Error(err)
 	}
 
-	parameters := []driver.Value{int64(1)}
-	for name, run := range map[string]func() error{
-		"exec with parameters":  func() error { _, err := conn.Exec("INSERT INTO t VALUES (?)", parameters); return err },
-		"query with parameters": func() error { _, err := conn.Query("SELECT * FROM t WHERE id = ?", parameters); return err },
-		"prepared statement":    func() error { _, err := conn.Prepare("SELECT * FROM t"); return err },
-		"transaction":           func() error { _, err := conn.Begin(); return err },
-	} {
-		if run() == nil {
-			t.Errorf("%s: expected an error", name)
-		}
-	}
+	_, err = conn.Begin()
+	expectUnsupported(t, err, "transactions")
 }
 
 // --- Connecting ---
