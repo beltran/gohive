@@ -5,6 +5,7 @@
 #   scripts/servers.sh hive [VERSION]     Without a version, the 3.1.3 of the integration tests
 #   scripts/servers.sh spark [TAG]
 #   scripts/servers.sh kyuubi [VERSION]   Its images are only for amd64
+#   scripts/servers.sh flink [VERSION]    1.20 is the last one that can be used like Hive
 #   scripts/servers.sh impala [VERSION]   Its images are only for amd64, and they take several GB
 
 set -eu
@@ -14,6 +15,7 @@ cd "$(dirname "$0")/.."
 export SERVER=${1:-}
 NETWORK=gohive-servers
 CONTAINERS=""
+JARS=""
 FAILED=0
 
 function run() {
@@ -58,6 +60,9 @@ function stop() {
     for container in $CONTAINERS; do
         docker rm -f -v "$container" > /dev/null 2>&1 || true
     done
+    if [ -n "$JARS" ]; then
+        rm -rf "$JARS"
+    fi
     if [ "$SERVER" = "hive" ] && [ -z "$CONTAINERS" ]; then
         bash scripts/hive.sh stop
     fi
@@ -100,6 +105,26 @@ function kyuubi() {
     run_tests 127.0.0.1:10010 NONE http
 }
 
+function flink() {
+    # Flink needs a metastore. The tables are in a volume that both share, and both write in it as root.
+    local maven=https://repo1.maven.org/maven2/org/apache/flink lib=/opt/flink/lib warehouse=/opt/hive/data/warehouse
+    local connector="flink-sql-connector-hive-3.1.3_2.12" hadoop="flink-shaded-hadoop-2-uber"
+    JARS=$(mktemp -d)
+    curl -fsSL --retry 3 -o "$JARS/hive.jar" "$maven/$connector/$1/$connector-$1.jar"
+    curl -fsSL --retry 3 -o "$JARS/hadoop.jar" "$maven/$hadoop/2.8.3-10.0/$hadoop-2.8.3-10.0.jar"
+    docker volume rm -f gohive-flink > /dev/null
+    run metastore -u root -v gohive-flink:$warehouse -e SERVICE_NAME=metastore apache/hive:3.1.3
+    wait_for metastore 9083
+    run flink -p 10000:10000 -v gohive-flink:$warehouse -v "$PWD/scripts/flink:/opt/hive-conf:ro" \
+        -v "$JARS/hive.jar:$lib/hive.jar:ro" -v "$JARS/hadoop.jar:$lib/hadoop.jar:ro" \
+        --entrypoint bash "flink:$1-scala_2.12-java8" -c "bin/jobmanager.sh start &&
+            bin/taskmanager.sh start -Dtaskmanager.numberOfTaskSlots=4 &&
+            exec bin/sql-gateway.sh start-foreground -Dsql-gateway.endpoint.type=hiveserver2 \
+                -Dsql-gateway.endpoint.hiveserver2.catalog.hive-conf-dir=/opt/hive-conf"
+    wait_for flink 10000
+    run_tests 127.0.0.1:10000 NOSASL binary
+}
+
 function impala() {
     # Like docker/quickstart.yml in the repository of Impala. The tables are in a volume that all of them share.
     local image="apache/impala:$1" logs="-redirect_stdout_stderr=false -logtostderr"
@@ -118,8 +143,8 @@ function impala() {
 }
 
 case "$SERVER" in
-    hive|spark|kyuubi|impala) ;;
-    *) sed -n '3,8p' "$0"; exit 1 ;;
+    hive|spark|kyuubi|flink|impala) ;;
+    *) sed -n '3,9p' "$0"; exit 1 ;;
 esac
 
 trap stop EXIT
@@ -129,6 +154,7 @@ case "$SERVER" in
     hive) hive "${2:-}" ;;
     spark) spark "${2:-3.5.10-scala}" ;;
     kyuubi) kyuubi "${2:-1.13.0}" ;;
+    flink) flink "${2:-1.20.6}" ;;
     impala) impala "${2:-4.5.3}" ;;
 esac
 
