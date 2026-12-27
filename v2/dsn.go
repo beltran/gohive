@@ -31,6 +31,10 @@ type DSN struct {
 	MaxSize           uint32 // 0 if it isn't set
 	ParseTime         bool
 	Loc               *time.Location // nil if it isn't set
+	ConnectTimeout    time.Duration  // This and the next ones are 0 if they aren't set
+	SocketTimeout     time.Duration
+	HTTPTimeout       time.Duration
+	PollInterval      time.Duration
 }
 
 // parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
@@ -142,13 +146,27 @@ func ParseDSN(dsn string) (*DSN, error) {
 			return nil, fmt.Errorf("invalid loc %q: %w", loc, err)
 		}
 	}
+	durations := map[string]*time.Duration{
+		"connectTimeout": &parsedDSN.ConnectTimeout,
+		"socketTimeout":  &parsedDSN.SocketTimeout,
+		"httpTimeout":    &parsedDSN.HTTPTimeout,
+		"pollInterval":   &parsedDSN.PollInterval,
+	}
+	for name, duration := range durations {
+		if value := query.Get(name); value != "" {
+			*duration, err = time.ParseDuration(value)
+			if err != nil || *duration <= 0 {
+				return nil, fmt.Errorf("invalid %s %q: it has to be a time with its unit, like 30s", name, value)
+			}
+		}
+	}
 
 	// Collect all other query parameters as Hive configuration properties
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
 			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
-			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" {
+			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" || durations[key] != nil {
 			continue
 		}
 		if len(values) > 0 {

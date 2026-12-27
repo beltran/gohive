@@ -384,7 +384,11 @@ func TestRealServerQueryWithoutRows(t *testing.T) {
 }
 
 func TestRealServerSlowQuery(t *testing.T) {
-	db := openRealServer(t, impalaOptions)
+	db := openRealServer(t, func(config *Config) {
+		impalaOptions(config)
+		// With a timeout the statement is asynchronous, the other tests without a context are synchronous
+		config.SocketTimeout, config.HTTPTimeout = 30*time.Second, 30*time.Second
+	})
 	var count int
 	start := time.Now()
 	if err := db.QueryRow(slowQuery(time.Second)).Scan(&count); err != nil {

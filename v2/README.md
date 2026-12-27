@@ -184,6 +184,29 @@ db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/
 
 In `Config` (see [Programmatic Connection](#programmatic-connection-hiveconnector)) they are `FetchSize` and `MaxSize`.
 
+## Timeouts
+The context of each call limits how long it can take as a whole. To notice a server that has stopped replying there are also these limits, which aren't set by default:
+
+| DSN | `Config` | Limit |
+|---|---|---|
+| `connectTimeout=10s` | `ConnectTimeout` | To open a connection, including TLS |
+| `socketTimeout=1m` | `SocketTimeout` | For each reply of the server, in binary mode |
+| `httpTimeout=1m` | `HTTPTimeout` | For each request, in HTTP mode |
+
+A statement can take longer than `socketTimeout` or `httpTimeout`, because the driver asks from time to time if it has finished. They can't be too short: Hive can take 5 seconds to say that a statement is still running (`hive.server2.long.polling.timeout`), Impala 10 seconds to say that there aren't rows yet (`FETCH_ROWS_TIMEOUT_MS`), and a server doesn't reply while it compiles a statement.
+
+`pollInterval=1s` (`PollInterval`) is how often the driver asks if a statement has finished, 200 ms by default.
+
+## Proxies and tunnels
+`DialContext` in `Config` opens the connections, for example through SSH:
+``` go
+db := gohive.OpenDB(gohive.Config{
+    Host:        "hs2.example.com",
+    Port:        10000,
+    DialContext: sshClient.DialContext,
+})
+```
+
 ## What Hive doesn't have
 - `RowsAffected` only works with Hive 4. The other servers don't say how many rows a statement has changed, so it returns an error.
 - `Begin` and `LastInsertId` always return an error. Each statement is committed by itself, and Hive doesn't generate IDs.

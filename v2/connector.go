@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"net"
 	"os"
 	"time"
 )
@@ -37,6 +38,18 @@ type Config struct {
 	// Loc is the time zone of the dates and timestamps of the server, UTC by default. It's used to read the columns with
 	// ParseTime, and to write the time.Time parameters.
 	Loc *time.Location
+
+	// ConnectTimeout is how long opening a connection can take, including TLS. By default only the context limits it.
+	ConnectTimeout time.Duration
+	// SocketTimeout is how long the server can take to reply to a request in binary mode. There's no limit by default. A
+	// statement can take longer, because the driver asks if it has finished with other requests.
+	SocketTimeout time.Duration
+	// HTTPTimeout is the same as SocketTimeout, in http mode.
+	HTTPTimeout time.Duration
+	// PollInterval is how often the driver asks if a statement has finished, 200 ms by default.
+	PollInterval time.Duration
+	// DialContext opens the connections, for example through a proxy. By default it's the one of net.Dialer.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 var _ driver.Connector = (*HiveConnector)(nil)
@@ -90,7 +103,14 @@ func (cfg Config) connectConfiguration() (*connectConfiguration, error) {
 	}
 	connCfg.MaxSize = cmp.Or(cfg.MaxSize, connCfg.MaxSize)
 	connCfg.ParseTime = cfg.ParseTime
-	connCfg.Loc = cmp.Or(cfg.Loc, time.UTC)
+	connCfg.Loc = cmp.Or(cfg.Loc, connCfg.Loc)
+	connCfg.ConnectTimeout = cfg.ConnectTimeout
+	connCfg.SocketTimeout = cfg.SocketTimeout
+	connCfg.HttpTimeout = cfg.HTTPTimeout
+	if cfg.PollInterval > 0 {
+		connCfg.PollIntervalInMillis = max(1, int(cfg.PollInterval.Milliseconds()))
+	}
+	connCfg.DialContext = cfg.DialContext
 
 	var err error
 	connCfg.TLSConfig, err = cfg.tlsConfig()

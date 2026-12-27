@@ -1,11 +1,16 @@
 package gohive
 
 import (
+	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"math"
+	"net"
 	"net/url"
 	"reflect"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,7 +224,11 @@ func TestTimeParameters(t *testing.T) {
 
 // The options of the driver aren't sent to the server, and if one is wrong it's an error.
 func TestDSNOptions(t *testing.T) {
-	options := url.Values{"parseTime": {"true"}, "loc": {"Europe/Madrid"}, "hive.exec.parallel": {"true"}}
+	options := url.Values{
+		"parseTime": {"true"}, "loc": {"Europe/Madrid"},
+		"connectTimeout": {"5s"}, "socketTimeout": {"1m30s"}, "httpTimeout": {"2m"}, "pollInterval": {"50ms"},
+		"hive.exec.parallel": {"true"},
+	}
 	dsn, err := ParseDSN("hive://host/db?" + options.Encode())
 	if err != nil {
 		t.Fatal(err)
@@ -227,11 +236,197 @@ func TestDSNOptions(t *testing.T) {
 	if !dsn.ParseTime || dsn.Loc.String() != "Europe/Madrid" {
 		t.Errorf("got %+v", dsn)
 	}
+	got := []time.Duration{dsn.ConnectTimeout, dsn.SocketTimeout, dsn.HTTPTimeout, dsn.PollInterval}
+	if want := []time.Duration{5 * time.Second, 90 * time.Second, 2 * time.Minute, 50 * time.Millisecond}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got the times %v, want %v", got, want)
+	}
 	if want := map[string]string{"hive.exec.parallel": "true"}; !reflect.DeepEqual(dsn.HiveConfiguration, want) {
 		t.Errorf("only the Hive properties should be sent to the server: %v", dsn.HiveConfiguration)
 	}
-	for _, option := range []string{"parseTime=yes", "loc=Mars/Base"} {
+	for _, option := range []string{"parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon"} {
+		name, _, _ := strings.Cut(option, "=")
 		_, err := sql.Open("hive", "hive://host/db?"+option)
-		expectError(t, err, "invalid "+option[:3])
+		expectError(t, err, "invalid "+name)
+	}
+}
+
+// All the options have to get to the connection, from a DSN and from a Config.
+func TestConfiguration(t *testing.T) {
+	madrid, err := time.LoadLocation("Europe/Madrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := &connectConfiguration{
+		Username: "user", Password: "password", Database: "db", Service: "impala", TransportMode: "http", HTTPPath: "path",
+		HiveConfiguration: map[string]string{"a": "b"}, FetchSize: 5, MaxSize: 6, ParseTime: true, Loc: madrid,
+		ConnectTimeout: time.Second, SocketTimeout: 2 * time.Second, HttpTimeout: 3 * time.Second, PollIntervalInMillis: 4,
+		ZookeeperNamespace: zookeeperDefaultNamespace,
+	}
+	fromDSN, err := (&Driver{}).OpenConnector("hive://user:password@host/db?transport=http&httpPath=path&service=impala&a=b&fetchSize=5&maxSize=6&" +
+		"parseTime=true&loc=Europe/Madrid&connectTimeout=1s&socketTimeout=2s&httpTimeout=3s&pollInterval=4ms")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fromDSN.(*connector).config; !reflect.DeepEqual(got, expected) {
+		t.Errorf("from the DSN: got %+v, want %+v", got, expected)
+	}
+	defaults := newConnectConfiguration()
+	defaults.Service = "hive"
+	fastest := *defaults
+	fastest.PollIntervalInMillis = 1
+	for _, test := range []struct {
+		config   Config
+		expected *connectConfiguration
+	}{
+		{Config{
+			Username: "user", Password: "password", Database: "db", Service: "impala", TransportMode: "http", HTTPPath: "path",
+			HiveConfiguration: map[string]string{"a": "b"}, FetchSize: 5, MaxSize: 6, ParseTime: true, Loc: madrid,
+			ConnectTimeout: time.Second, SocketTimeout: 2 * time.Second, HTTPTimeout: 3 * time.Second, PollInterval: 4 * time.Millisecond,
+		}, expected},
+		{Config{}, defaults},
+		{Config{PollInterval: time.Microsecond}, &fastest}, // With 0 it would ask all the time
+	} {
+		if got, err := test.config.connectConfiguration(); err != nil || !reflect.DeepEqual(got, test.expected) {
+			t.Errorf("got %+v, want %+v, error: %v", got, test.expected, err)
+		}
+	}
+}
+
+// The timeouts are for each request, so a statement can take longer.
+func TestRequestTimeouts(t *testing.T) {
+	for transport, option := range map[string]string{"binary": "&socketTimeout=200ms", "http": "&httpTimeout=200ms"} {
+		t.Run(transport, func(t *testing.T) {
+			t.Parallel()
+			hive := &fakeHive{queryTime: 500 * time.Millisecond}
+			db := openDB(t, hive.serveDSN(t, transport)+option+"&pollInterval=10ms")
+			for name, run := range map[string]func() error{
+				"query": func() error {
+					var id int
+					return db.QueryRow("SELECT id FROM t").Scan(&id)
+				},
+				"exec": func() error { _, err := db.Exec("INSERT INTO t VALUES (1)"); return err },
+			} {
+				hive.read(func() { hive.fetchCalls = 0 })
+				start := time.Now()
+				if err := run(); err != nil {
+					t.Errorf("%s: %v", name, err)
+				}
+				if elapsed := time.Since(start); elapsed < hive.queryTime {
+					t.Errorf("%s: it returned after %v, before the statement finished", name, elapsed)
+				}
+			}
+			hive.read(func() {
+				if hive.asyncCalls != len(hive.statements) || hive.openOperations != 0 {
+					t.Errorf("%d of %d statements were asynchronous, %d are open", hive.asyncCalls, len(hive.statements), hive.openOperations)
+				}
+				hive.compileTime = time.Second
+			})
+			if _, err := db.Query("SELECT id FROM t"); err == nil {
+				t.Error("a request that takes a second should fail")
+			}
+			hive.read(func() { hive.compileTime, hive.fetchCalls = 0, 0 })
+			if err := db.Ping(); err != nil {
+				t.Errorf("the next request should work: %v", err)
+			}
+		})
+	}
+}
+
+func TestConnectTimeouts(t *testing.T) {
+	neverReplies := newTrackingListener(t, "127.0.0.1:0") // The system accepts the connection, but nobody reads it
+	hangs := func(ctx context.Context, network, address string) (net.Conn, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	for _, transport := range []string{"binary", "http"} {
+		for name, config := range map[string]Config{
+			"dialer": {DialContext: hangs},
+			"TLS":    {SSLInsecureSkip: true},
+		} {
+			t.Run(transport+" "+name, func(t *testing.T) {
+				config.Host, config.Port, config.TransportMode = "127.0.0.1", neverReplies.port(), transport
+				config.ConnectTimeout = 100 * time.Millisecond
+				db := OpenDB(config)
+				defer db.Close()
+				within(t, 3*time.Second, func() {
+					if err := db.Ping(); err == nil {
+						t.Error("expected an error, the server doesn't reply")
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestDialContext(t *testing.T) {
+	for _, transport := range []string{"binary", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			hive := &fakeHive{}
+			var listener *trackingListener
+			if transport == "http" {
+				listener = hive.serveHTTP(t, nil)
+			} else {
+				listener = hive.serveBinary(t, "127.0.0.1:0")
+			}
+			var dialed atomic.Value
+			db := OpenDB(Config{
+				Host: "hive.internal", Port: 10000, Auth: "NOSASL", TransportMode: transport,
+				DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+					dialed.Store(network + " " + address)
+					conn, err := (&net.Dialer{}).DialContext(ctx, network, listener.Addr().String())
+					return struct{ net.Conn }{conn}, err // Like the ones of a tunnel, it isn't a net.TCPConn
+				},
+			})
+			defer db.Close()
+			for range 2 { // The second one reuses the connection
+				if err := db.Ping(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if accepted, _ := listener.counts(); dialed.Load() != "tcp hive.internal:10000" || accepted != 1 {
+				t.Errorf("it connected to %v, %d times", dialed.Load(), accepted)
+			}
+		})
+	}
+}
+
+func TestPollInterval(t *testing.T) {
+	const calls = 100 // With the default it would take 20 seconds
+	hive := &fakeHive{onStatus: func(call int) *hiveserver.TGetOperationStatusResp {
+		if call < calls {
+			return operationInState(hiveserver.TOperationState_RUNNING_STATE)
+		}
+		return operationInState(hiveserver.TOperationState_FINISHED_STATE)
+	}}
+	db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL", PollInterval: time.Millisecond})
+	defer db.Close()
+	within(t, 10*time.Second, func() {
+		if _, err := db.ExecContext(t.Context(), "INSERT INTO t VALUES (1)"); err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+// A long interval can't delay the end of the context.
+func TestContextEndsBetweenPolls(t *testing.T) {
+	for name, hive := range map[string]*fakeHive{
+		"while it runs": {onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+			return operationInState(hiveserver.TOperationState_RUNNING_STATE)
+		}},
+		"while it fetches": {onFetch: func(int) *hiveserver.TFetchResultsResp { return stillExecuting() }},
+		"without rows yet": {onFetch: func(int) *hiveserver.TFetchResultsResp { return intRows(true) }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL", PollInterval: time.Hour})
+			defer db.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			within(t, 3*time.Second, func() {
+				var id int
+				if err := db.QueryRowContext(ctx, "SELECT id FROM t").Scan(&id); !errors.Is(err, context.DeadlineExceeded) {
+					t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+				}
+			})
+		})
 	}
 }

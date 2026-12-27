@@ -51,6 +51,10 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		MaxSize:           dsn.MaxSize,
 		ParseTime:         dsn.ParseTime,
 		Loc:               dsn.Loc,
+		ConnectTimeout:    dsn.ConnectTimeout,
+		SocketTimeout:     dsn.SocketTimeout,
+		HTTPTimeout:       dsn.HTTPTimeout,
+		PollInterval:      dsn.PollInterval,
 	}.connectConfiguration()
 	if err != nil {
 		return nil, err
@@ -216,7 +220,7 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	}
 	// The operation uses resources in the server until it's closed
 	defer cursor.close(ctx)
-	if !canEnd(ctx) {
+	if !c.conn.isAsync(ctx) {
 		// Otherwise exec has already waited
 		if err := cursor.waitForCompletion(ctx); err != nil {
 			return nil, err

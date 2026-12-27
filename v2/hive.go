@@ -506,9 +506,10 @@ func getHTTPClient(configuration *connectConfiguration) (httpClient *http.Client
 		httpClient = &http.Client{
 			Timeout: configuration.HttpTimeout,
 			Transport: &http.Transport{
-				TLSClientConfig:   tlsConfiguration(configuration),
-				DialContext:       configuration.dial,
-				DisableKeepAlives: configuration.DisableKeepAlives,
+				TLSClientConfig:     tlsConfiguration(configuration),
+				TLSHandshakeTimeout: configuration.ConnectTimeout,
+				DialContext:         configuration.dial,
+				DisableKeepAlives:   configuration.DisableKeepAlives,
 			},
 		}
 		protocol = "https"
@@ -564,7 +565,7 @@ func (c *cursor) execute(ctx context.Context, query string) {
 		return
 	}
 
-	if canEnd(ctx) {
+	if c.conn.isAsync(ctx) {
 		if err := c.waitForCompletion(ctx); err != nil {
 			// The caller won't get anything to close, so the operation has to be closed here
 			c.resetState(ctx)
@@ -603,9 +604,10 @@ func (c *cursor) handleDoneContext(ctx context.Context) {
 	c.state = _FINISHED
 }
 
-// canEnd returns whether the context has a deadline or can be cancelled
-func canEnd(ctx context.Context) bool {
-	return ctx.Done() != nil
+// isAsync returns whether the server should reply as soon as a statement starts, instead of when it finishes. It's
+// needed if the context can end, to cancel the statement, and if there's a timeout for each request.
+func (c *connection) isAsync(ctx context.Context) bool {
+	return ctx.Done() != nil || c.configuration.SocketTimeout > 0 || c.configuration.HttpTimeout > 0
 }
 
 // withGracePeriod returns a context that ends some time after ctx does, for the requests that ctx shouldn't
@@ -617,7 +619,7 @@ func withGracePeriod(ctx context.Context, period time.Duration) (extended contex
 }
 
 // executeSync sends a query to hive for execution with a context. The server replies when the query is
-// finished, except if the context can end. Then it replies as soon as the query starts and the caller has
+// finished, except if it's asynchronous. Then it replies as soon as the query starts and the caller has
 // to wait for it. The context doesn't interrupt the request: the reply has the handle that is needed to
 // cancel the query, without it the query would run until the end.
 func (c *cursor) executeSync(ctx context.Context, query string) {
@@ -631,7 +633,7 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.conn.clientMu.Lock()
 	executeReq.SessionHandle = c.conn.sessionHandle
 	executeReq.Statement = query
-	executeReq.RunAsync = canEnd(ctx)
+	executeReq.RunAsync = c.conn.isAsync(ctx)
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
 	requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
@@ -719,11 +721,10 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 			return nil
 		}
 
-		select {
-		case <-ctx.Done():
+		c.conn.pause(ctx)
+		if ctx.Err() != nil {
 			c.cancel()
 			return ctx.Err()
-		case <-time.After(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond):
 		}
 	}
 }
@@ -1283,7 +1284,7 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 
 			if safeStatus(responseFetch.GetStatus()).GetStatusCode() == hiveserver.TStatusCode_STILL_EXECUTING_STATUS {
 				// Impala sends it, without results, if the query needs more time
-				time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
+				c.conn.pause(ctx)
 				continue
 			}
 			if !success(safeStatus(responseFetch.GetStatus())) {
@@ -1301,7 +1302,7 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 				return
 			}
 			// There are no rows yet but the server says there will be
-			time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
+			c.conn.pause(ctx)
 		}
 	}()
 
@@ -1532,6 +1533,14 @@ func (c *connection) requestContext(ctx context.Context) (requestCtx context.Con
 		return ctx, func() bool { return true }
 	}
 	return withGracePeriod(ctx, c.gracePeriod)
+}
+
+// pause waits before asking the server again, or until the context ends.
+func (c *connection) pause(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Duration(c.configuration.PollIntervalInMillis) * time.Millisecond):
+	}
 }
 
 // ping checks that the server replies and that it hasn't lost the session. The JDBC driver uses the same request.
