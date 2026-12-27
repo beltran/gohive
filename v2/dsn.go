@@ -29,6 +29,8 @@ type DSN struct {
 	HTTPPath          string
 	FetchSize         int64  // 0 if it isn't set
 	MaxSize           uint32 // 0 if it isn't set
+	SSL               bool
+	SSLCAFile         string
 	ParseTime         bool
 	Loc               *time.Location // nil if it isn't set
 	ConnectTimeout    time.Duration  // This and the next ones are 0 if they aren't set
@@ -112,6 +114,15 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if httpPath := query.Get("httpPath"); httpPath != "" {
 		parsedDSN.HTTPPath = httpPath
 	}
+	if ssl := query.Get("ssl"); ssl != "" {
+		parsedDSN.SSL, err = strconv.ParseBool(ssl)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ssl %q: it has to be true or false", ssl)
+		}
+	}
+	if sslCA := query.Get("sslca"); sslCA != "" {
+		parsedDSN.SSLCAFile = sslCA
+	}
 	if sslCert := query.Get("sslcert"); sslCert != "" {
 		parsedDSN.SSLCertFile = sslCert
 	}
@@ -165,7 +176,7 @@ func ParseDSN(dsn string) (*DSN, error) {
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
-			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
+			key == "httpPath" || key == "ssl" || key == "sslca" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
 			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" || durations[key] != nil {
 			continue
 		}

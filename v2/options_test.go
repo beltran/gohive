@@ -2,12 +2,15 @@ package gohive
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"math"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -222,10 +225,48 @@ func TestTimeParameters(t *testing.T) {
 	}
 }
 
+func TestTLSInDSN(t *testing.T) {
+	certPEM, keyPEM := generateSelfSignedCert(t)
+	certificate, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(caFile, certPEM, 0600); err != nil {
+		t.Fatal(err)
+	}
+	listener := newTrackingListener(t, "127.0.0.1:0")
+	hive := &fakeHive{}
+	hive.serve(tls.NewListener(listener, &tls.Config{Certificates: []tls.Certificate{certificate}}))
+	for options, expected := range map[string]string{
+		"&sslca=" + caFile:                      "",
+		"&ssl=true&sslca=" + caFile:             "",
+		"&sslinsecureskipverify=true":           "",
+		"&ssl=1&sslinsecureskipverify=true":     "",
+		"&ssl=true":                             "certificate", // Its CA isn't in the system
+		"&ssl=true&sslinsecureskipverify=false": "certificate",
+	} {
+		err := openDB(t, binaryDSN(listener)+options).Ping()
+		if expected != "" {
+			expectError(t, err, expected)
+		} else if err != nil {
+			t.Errorf("%s: %v", options, err)
+		}
+	}
+	for _, options := range []string{"", "&ssl=false"} {
+		if openDB(t, binaryDSN(listener)+options).Ping() == nil {
+			t.Errorf("%q: it should connect without TLS and fail", options)
+		}
+	}
+	_, err = sql.Open("hive", binaryDSN(listener)+"&sslca=/missing.pem")
+	expectError(t, err, "/missing.pem")
+}
+
 // The options of the driver aren't sent to the server, and if one is wrong it's an error.
 func TestDSNOptions(t *testing.T) {
 	options := url.Values{
 		"parseTime": {"true"}, "loc": {"Europe/Madrid"},
+		"ssl": {"true"}, "sslca": {"/ca.pem"},
 		"connectTimeout": {"5s"}, "socketTimeout": {"1m30s"}, "httpTimeout": {"2m"}, "pollInterval": {"50ms"},
 		"hive.exec.parallel": {"true"},
 	}
@@ -233,7 +274,7 @@ func TestDSNOptions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !dsn.ParseTime || dsn.Loc.String() != "Europe/Madrid" {
+	if !dsn.ParseTime || dsn.Loc.String() != "Europe/Madrid" || !dsn.SSL || dsn.SSLCAFile != "/ca.pem" {
 		t.Errorf("got %+v", dsn)
 	}
 	got := []time.Duration{dsn.ConnectTimeout, dsn.SocketTimeout, dsn.HTTPTimeout, dsn.PollInterval}
@@ -243,7 +284,7 @@ func TestDSNOptions(t *testing.T) {
 	if want := map[string]string{"hive.exec.parallel": "true"}; !reflect.DeepEqual(dsn.HiveConfiguration, want) {
 		t.Errorf("only the Hive properties should be sent to the server: %v", dsn.HiveConfiguration)
 	}
-	for _, option := range []string{"parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon"} {
+	for _, option := range []string{"ssl=yes", "parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon"} {
 		name, _, _ := strings.Cut(option, "=")
 		_, err := sql.Open("hive", "hive://host/db?"+option)
 		expectError(t, err, "invalid "+name)

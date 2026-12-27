@@ -33,6 +33,9 @@ type Config struct {
 	FetchSize         int64  // How many rows to get in each request, 1000 by default
 	MaxSize           uint32 // Maximum size in bytes of a message in binary mode, 16384000 by default. NOSASL doesn't have one
 
+	// SSL turns on TLS. The other options that start with SSL also do it, so it's only needed if none of them is set.
+	SSL bool
+
 	// ParseTime makes the DATE and TIMESTAMP columns time.Time, instead of string.
 	ParseTime bool
 	// Loc is the time zone of the dates and timestamps of the server, UTC by default. It's used to read the columns with
@@ -125,7 +128,7 @@ func (cfg Config) tlsConfig() (*tls.Config, error) {
 	if (cfg.SSLCertFile == "") != (cfg.SSLKeyFile == "") {
 		return nil, fmt.Errorf("failed to configure SSL: both the certificate and the key are needed")
 	}
-	if cfg.SSLCertFile == "" && cfg.SSLCAFile == "" && !cfg.SSLInsecureSkip {
+	if cfg.SSLCertFile == "" && cfg.SSLCAFile == "" && !cfg.SSLInsecureSkip && !cfg.SSL {
 		return nil, nil
 	}
 

@@ -174,6 +174,25 @@ This implies setting in hive-site.xml:
 - `hive.server2.transport.mode = http`
 - `hive.server2.thrift.http.port = 10001`
 
+### Connect using TLS
+``` go
+import (
+    "database/sql"
+    _ "github.com/beltran/gohive/v2"
+)
+
+db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/default?ssl=true&sslca=/path/to/ca-cert.crt")
+if err != nil {
+    log.Fatal(err)
+}
+defer db.Close()
+```
+- `ssl=true` is enough if the system knows the CA that signed the certificate of the server. If not, `sslca` is the file with the CA.
+- `sslcert` and `sslkey` are the files with the certificate and the key of the client, if the server asks for them.
+- `sslinsecureskipverify=true` doesn't check the certificate of the server, so the connection isn't safe. It's only for testing.
+
+Any of them turns on TLS, also without `ssl=true`.
+
 ## Reading big results
 The driver gets the rows in groups of 1000. When the network is slow, reading a big result is faster with bigger groups:
 ``` go
@@ -308,7 +327,7 @@ db := gohive.OpenDB(gohive.Config{
 defer db.Close()
 ```
 
-> **Note:** When `TLSConfig` is provided directly, `SSLCertFile`, `SSLKeyFile`, `SSLCAFile`, and `SSLInsecureSkip` are ignored.
+> **Note:** When `TLSConfig` is provided directly, `SSL`, `SSLCertFile`, `SSLKeyFile`, `SSLCAFile`, and `SSLInsecureSkip` are ignored.
 
 ## Connection to the Hive Metastore
 
