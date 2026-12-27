@@ -1,6 +1,6 @@
 package gohive
 
-// Tests that have to pass with every server: Hive, Spark, Kyuubi and Impala. To run them:
+// Tests that have to pass with every server: Hive, Spark, Kyuubi, Flink and Impala. To run them:
 //   bash scripts/servers.sh spark
 
 import (
@@ -132,6 +132,9 @@ func TestRealServerTypes(t *testing.T) {
 	for i, column := range types {
 		if value, null := got[2*i], got[2*i+1]; !reflect.DeepEqual(value, column.expected) || null != nil {
 			t.Errorf("%s: got %#v and %#v, want %#v and nil", column.name, value, null, column.expected)
+		}
+		if column.name == "TINYINT" && os.Getenv("SERVER") == "flink" {
+			continue // Flink says that it's BINARY
 		}
 		if name, _, _ := strings.Cut(column.name, "("); columns[2*i].DatabaseTypeName() != name {
 			t.Errorf("%s: the type is %s", column.name, columns[2*i].DatabaseTypeName())

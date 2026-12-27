@@ -195,7 +195,7 @@ bash scripts/hive.sh stop
 ```
 The other modes are `binary-kerberos` and `http-kerberos`.
 
-The tests of `real_server_test.go` have to pass with every server. To run them with `hive`, `spark`, `kyuubi` or `impala`:
+The tests of `real_server_test.go` have to pass with every server. To run them with `hive`, `spark`, `kyuubi`, `flink` or `impala`:
 ```
 bash scripts/servers.sh spark
 ```

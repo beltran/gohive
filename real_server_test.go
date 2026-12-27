@@ -1,6 +1,6 @@
 package gohive
 
-// Tests that have to pass with every server: Hive, Spark, Kyuubi and Impala. To run them:
+// Tests that have to pass with every server: Hive, Spark, Kyuubi, Flink and Impala. To run them:
 //   bash scripts/servers.sh spark
 
 import (
@@ -76,6 +76,10 @@ func slowQuery(duration time.Duration) string {
 	return "SELECT count(a) FROM (SELECT " + slow(duration) + " AS a) t"
 }
 
+func slowInsert(table string, duration time.Duration) string {
+	return "INSERT INTO " + table + " SELECT CASE WHEN " + slow(duration) + " IS NULL THEN 1 ELSE 2 END, 'a'"
+}
+
 func mustExec(t *testing.T, cursor *Cursor, statement string) {
 	t.Helper()
 	if cursor.Exec(background, statement); cursor.Err != nil {
@@ -137,6 +141,9 @@ func TestRealServerTypes(t *testing.T) {
 		if !reflect.DeepEqual(value, column.expected) || null != nil {
 			t.Errorf("%s: got %#v and %#v, want %#v and nil", column.name, value, null, column.expected)
 		}
+		if column.name == "TINYINT" && os.Getenv("SERVER") == "flink" {
+			continue // Flink says that it's BINARY
+		}
 		if name, _, _ := strings.Cut(column.name, "("); description[2*i][1] != name+"_TYPE" {
 			t.Errorf("%s: the type is %s", column.name, description[2*i][1])
 		}
@@ -180,7 +187,7 @@ func TestRealServerRows(t *testing.T) {
 func TestRealServerExecWaits(t *testing.T) {
 	cursor := openRealServer(t, nil)
 	table := newTable(t, cursor)
-	mustExec(t, cursor, "INSERT INTO "+table+" SELECT CASE WHEN "+slow(2*time.Second)+" IS NULL THEN 1 ELSE 2 END, 'a'")
+	mustExec(t, cursor, slowInsert(table, 2*time.Second))
 	expectCount(t, cursor, table, 1)
 }
 
@@ -230,10 +237,15 @@ func TestRealServerSlowQuery(t *testing.T) {
 
 func TestRealServerContext(t *testing.T) {
 	cursor := openRealServer(t, impalaOptions)
+	statement := slowQuery(time.Minute)
+	if os.Getenv("SERVER") == "flink" {
+		// Its queries finish immediately, and it doesn't reply to the request for the rows until there are some
+		statement = slowInsert(newTable(t, cursor), time.Minute)
+	}
 	ctx, cancel := context.WithTimeout(background, 2*time.Second)
 	defer cancel()
 	start := time.Now()
-	if cursor.Exec(ctx, slowQuery(time.Minute)); !errors.Is(cursor.Err, context.DeadlineExceeded) {
+	if cursor.Exec(ctx, statement); !errors.Is(cursor.Err, context.DeadlineExceeded) {
 		t.Errorf("got error %v, want %v", cursor.Err, context.DeadlineExceeded)
 	}
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
