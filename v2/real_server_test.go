@@ -263,6 +263,15 @@ func TestRealServerErrors(t *testing.T) {
 	db := openRealServer(t, nil)
 	_, err := db.Query("SELECT * FROM missing_table")
 	expectError(t, err, "missing_table")
+	server := os.Getenv("SERVER")
+	state := map[string]string{"hive": "42S02", "spark": "42P01", "impala": "HY000"}[server] // The others don't send it
+	var hiveErr HiveError
+	if !errors.As(err, &hiveErr) || hiveErr.SQLState != state || (server == "hive" && hiveErr.ErrorCode != 10001) {
+		t.Errorf("it should be a HiveError with the SQLSTATE %q: %#v", state, err)
+	}
+	if server != "flink" && !strings.Contains(hiveErr.Message, "missing_table") { // Flink only says it in the details
+		t.Errorf("the message doesn't have the table: %s", hiveErr.Message)
+	}
 	_, err = db.Exec("INSERT INTO missing_table VALUES (1)")
 	expectError(t, err, "missing_table")
 	if err := db.Ping(); err != nil {

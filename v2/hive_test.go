@@ -699,7 +699,7 @@ func TestHiveError(t *testing.T) {
 		t.Fatal("Querying a non-existing table should cause an error")
 	}
 
-	hiveErr, ok := cursor.error().(hiveError)
+	hiveErr, ok := cursor.error().(HiveError)
 	if !ok {
 		t.Fatal("A HiveError should have been returned")
 	}

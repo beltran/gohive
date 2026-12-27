@@ -154,7 +154,17 @@ db, err := sql.Open("hive", "hive://myUsername:myPassword@hs2.example.com:10000/
 - `fetchSize` is the number of rows in each group. Hive doesn't send more than `hive.server2.thrift.resultset.max.fetch.size`, which is 10000 by default.
 - `maxSize` is the maximum size in bytes of the messages of the server, 16384000 by default. A query fails if a group is bigger, so it may have to be increased with `fetchSize`, or when the rows are big. It's only used in binary mode, and not with `auth=NOSASL`.
 
-In `Config` (see the next section) they are `FetchSize` and `MaxSize`.
+In `Config` (see [Programmatic Connection](#programmatic-connection-hiveconnector)) they are `FetchSize` and `MaxSize`.
+
+## Errors
+When the server replies with an error, it can be read as a `HiveError`:
+``` go
+var hiveErr gohive.HiveError
+if errors.As(err, &hiveErr) && hiveErr.SQLState == "42S02" {
+    // The table doesn't exist
+}
+```
+`Message`, `ErrorCode` and `SQLState` are what the server sent, so they depend on it. For a table that doesn't exist Hive sends the code 10001 and the SQLSTATE `42S02`, and Spark only the SQLSTATE `42P01`. With Impala, Kyuubi and Flink only the text says it.
 
 ## Programmatic Connection (HiveConnector)
 

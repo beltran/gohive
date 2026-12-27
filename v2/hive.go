@@ -1,6 +1,7 @@
 package gohive
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -123,23 +124,38 @@ func (c *connectConfiguration) setSizes(fetchSize int64, maxSize uint32) {
 	}
 }
 
-// hiveError represents an error surfaced from Hive. We attach the specific Error code along with the usual message.
-type hiveError struct {
-	error
-
-	// Simple error message, without the full stack trace. Surfaced from Thrift.
+// HiveError is an error that the server replied to a request. errors.As finds it in the errors of the driver:
+//
+//	var hiveErr gohive.HiveError
+//	if errors.As(err, &hiveErr) && hiveErr.SQLState == "42S02" {
+//		// The table doesn't exist
+//	}
+type HiveError struct {
+	// Message is the one of the server, without its stack trace.
 	Message string
-	// See https://github.com/apache/hive/blob/master/common/src/java/org/apache/hadoop/hive/ql/ErrorMsg.java for info about error codes
+	// ErrorCode is the code of Hive, for example 10001 if a table doesn't exist. Spark always sends 0. They are listed in
+	// https://github.com/apache/hive/blob/master/common/src/java/org/apache/hadoop/hive/ql/ErrorMsg.java
 	ErrorCode int
+	// SQLState is a code of five characters. It can be empty, and the servers don't always agree: if a table doesn't
+	// exist it's 42S02 in Hive and 42P01 in Spark.
+	SQLState string
+
+	text string
+}
+
+// Error returns a text with all the fields.
+func (e HiveError) Error() string {
+	return cmp.Or(e.text, e.Message)
 }
 
 // newStatusError returns the error for a response with an unsuccessful status
 func newStatusError(message string, status *hiveserver.TStatus) error {
 	status = safeStatus(status)
-	return hiveError{
-		error:     errors.New(message + ": " + statusString(status)),
+	return HiveError{
 		Message:   status.GetErrorMessage(),
 		ErrorCode: int(status.GetErrorCode()),
+		SQLState:  status.GetSqlState(),
+		text:      message + ": " + statusString(status),
 	}
 }
 
@@ -694,11 +710,12 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		case hiveserver.TOperationState_INITIALIZED_STATE, hiveserver.TOperationState_PENDING_STATE, hiveserver.TOperationState_RUNNING_STATE:
 		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
 			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
-			return hiveError{
-				error: errors.Errorf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
-					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
+			return HiveError{
 				Message:   response.GetErrorMessage(),
 				ErrorCode: int(response.GetErrorCode()),
+				SQLState:  response.GetSqlState(),
+				text: fmt.Sprintf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
+					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
 			}
 		default:
 			return nil

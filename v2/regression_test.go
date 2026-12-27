@@ -160,15 +160,14 @@ func TestExecWaitsForOperationToFinish(t *testing.T) {
 func TestExecReportsBackgroundFailure(t *testing.T) {
 	hive := &fakeHive{onExecute: noResultSet, onStatus: func(int) *hiveserver.TGetOperationStatusResp {
 		resp := operationInState(hiveserver.TOperationState_ERROR_STATE)
-		message := "disk quota exceeded"
-		resp.ErrorMessage = &message
+		message, sqlState, code := "disk quota exceeded", "08S01", int32(2)
+		resp.ErrorMessage, resp.SqlState, resp.ErrorCode = &message, &sqlState, &code
 		return resp
 	}}
 	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
 	_, err := db.Exec("INSERT INTO t VALUES (1)")
-	if err == nil || !strings.Contains(err.Error(), "disk quota exceeded") {
-		t.Fatalf("expected the error of the operation, got: %v", err)
-	}
+	expectError(t, err, "Error while executing query: ERROR_STATE SqlState:08S01 ErrorCode:2 ErrorMessage:disk quota exceeded")
+	expectHiveError(t, err, HiveError{Message: "disk quota exceeded", ErrorCode: 2, SQLState: "08S01"})
 	hive.read(func() {
 		if hive.openOperations != 0 {
 			t.Errorf("%d operations were left open in the server", hive.openOperations)
@@ -678,6 +677,21 @@ func TestErrorIncludesServerMessage(t *testing.T) {
 		if !strings.Contains(err.Error(), expected) {
 			t.Errorf("%q is missing in the error: %v", expected, err)
 		}
+	}
+	expectHiveError(t, err, HiveError{Message: "Table not found 'missing'", ErrorCode: 10001, SQLState: "42S02"})
+	if text := (HiveError{Message: "It isn't from the driver"}).Error(); text != "It isn't from the driver" {
+		t.Errorf("the text is %q", text)
+	}
+}
+
+// expectHiveError checks the fields of the error.
+func expectHiveError(t *testing.T, err error, expected HiveError) {
+	t.Helper()
+	var got HiveError
+	if !errors.As(err, &got) {
+		t.Errorf("it isn't a HiveError: %v", err)
+	} else if got.text = ""; got != expected {
+		t.Errorf("got the fields %+v, want %+v", got, expected)
 	}
 }
 
