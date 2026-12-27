@@ -1,0 +1,29 @@
+# Tests both modules with each of the servers that speak the protocol of Hive.
+# The complete tests of Hive, with Kerberos and TLS, are in Travis.
+name: Servers
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.server }}
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [hive, spark 3.5.10-scala, spark 4.3.0-scala]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+          cache-dependency-path: "**/go.sum"
+      - run: bash scripts/servers.sh ${{ matrix.server }}

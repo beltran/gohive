@@ -288,3 +288,9 @@ cd ..
 bash scripts/hive.sh stop
 ```
 The other modes are `binary-kerberos` and `http-kerberos`.
+
+The tests of `real_server_test.go` have to pass with every server. To run them with Hive or Spark (from the root of the repository):
+```
+bash scripts/servers.sh spark
+```
+This only needs Docker and Go.
