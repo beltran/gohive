@@ -301,7 +301,6 @@ func TestConfiguration(t *testing.T) {
 		Username: "user", Password: "password", Database: "db", Service: "impala", TransportMode: "http", HTTPPath: "path",
 		HiveConfiguration: map[string]string{"a": "b"}, FetchSize: 5, MaxSize: 6, ParseTime: true, Loc: madrid,
 		ConnectTimeout: time.Second, SocketTimeout: 2 * time.Second, HttpTimeout: 3 * time.Second, PollIntervalInMillis: 4,
-		ZookeeperNamespace: zookeeperDefaultNamespace,
 	}
 	fromDSN, err := (&Driver{}).OpenConnector("hive://user:password@host/db?transport=http&httpPath=path&service=impala&a=b&fetchSize=5&maxSize=6&" +
 		"parseTime=true&loc=Europe/Madrid&connectTimeout=1s&socketTimeout=2s&httpTimeout=3s&pollInterval=4ms")

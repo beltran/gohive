@@ -216,13 +216,14 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	}
 
 	cursor := c.conn.cursor()
+	cursor.options = statementOptionsFrom(ctx)
 	cursor.exec(ctx, query)
 	if cursor.error() != nil {
 		return nil, cursor.error()
 	}
 	// The operation uses resources in the server until it's closed
 	defer cursor.close(ctx)
-	if !c.conn.isAsync(ctx) {
+	if !cursor.isAsync(ctx) {
 		// Otherwise exec has already waited
 		if err := cursor.waitForCompletion(ctx); err != nil {
 			return nil, err
@@ -250,6 +251,7 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 	}
 
 	cursor := c.conn.cursor()
+	cursor.options = statementOptionsFrom(ctx)
 	cursor.exec(ctx, query)
 	if cursor.error() != nil {
 		return nil, cursor.error()

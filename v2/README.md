@@ -193,6 +193,21 @@ defer db.Close()
 
 Any of them turns on TLS, also without `ssl=true`.
 
+## Settings, query ID and logs of a statement
+They go in the context of the statement:
+``` go
+ctx = gohive.WithSettings(ctx, map[string]string{"hive.exec.parallel": "true"})
+ctx = gohive.WithQueryID(ctx, func(id string) { log.Println("running", id) })
+ctx = gohive.WithLogs(ctx, func(line string) { log.Println(line) })
+rows, err := db.QueryContext(ctx, "SELECT count(*) FROM my_table")
+```
+- `WithSettings` only changes that statement. In Impala they are the query options. Spark and Kyuubi ignore them without an error, so there use `SET` in a `sql.Conn`.
+- `WithQueryID` gives the ID that finds the statement in the logs of the server, before it finishes. In Spark it's the same for all the statements of a connection, and Flink doesn't have it.
+- `WithLogs` gives each line that the server logs while the statement runs, also if it fails. Hive and Kyuubi have them. They can take some seconds to arrive.
+- The statement waits for the functions, so they shouldn't take long, and they can't use the same `sql.Conn`.
+
+The settings for all the statements go in the DSN, like `?hive.exec.parallel=true`. Don't write `SET a=1; SELECT ...` in one string: Hive takes everything after the `=` as the value, so the query doesn't run and there's no error.
+
 ## Reading big results
 The driver gets the rows in groups of 1000. When the network is slow, reading a big result is faster with bigger groups:
 ``` go

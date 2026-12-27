@@ -431,6 +431,85 @@ func TestRealServerContext(t *testing.T) {
 	}
 }
 
+// The setting has to change the reply of the server, and only for one statement.
+func TestRealServerSettings(t *testing.T) {
+	db := openRealServer(t, nil)
+	db.SetMaxOpenConns(1)
+	server := os.Getenv("SERVER")
+	name, value, statement := "gohive.test", "changed", "SELECT '${hiveconf:gohive.test}'"
+	read := func(ctx context.Context) (text string) {
+		rows, err := db.QueryContext(ctx, statement)
+		if err != nil {
+			return err.Error()
+		}
+		defer rows.Close()
+		for rows.Next() {
+			columns, _ := rows.Columns()
+			got, pointers := make([]sql.NullString, len(columns)), make([]any, len(columns))
+			for i := range got {
+				pointers[i] = &got[i]
+			}
+			if err := rows.Scan(pointers...); err != nil {
+				t.Error(err)
+			}
+			text += fmt.Sprint(got)
+		}
+		return text
+	}
+	switch server {
+	case "impala": // The type of the result depends on it
+		name, value, statement = "DECIMAL_V2", "false", "SELECT typeof(CAST(1 AS DECIMAL(5,2)) * CAST(3 AS DECIMAL(5,2)))"
+	case "flink": // It's an error
+		name, value, statement = "parallelism.default", "wrong", "SELECT 1"
+	}
+	before := read(context.Background())
+	with := read(WithSettings(context.Background(), map[string]string{name: value}))
+	after := read(context.Background())
+	t.Logf("before: %s, with the setting: %s, after: %s", before, with, after)
+	if before != after {
+		t.Errorf("the setting is still there: %s", after)
+	}
+	if changes := server != "spark" && server != "kyuubi"; changes != (with != before) {
+		t.Errorf("the setting changes the statement: %v", !changes)
+	}
+}
+
+func TestRealServerQueryIDAndLogs(t *testing.T) {
+	db := openRealServer(t, func(config *Config) { config.FetchSize = 10 })
+	table := newTable(t, db)
+	var ids, logs []string
+	ctx := WithLogs(WithQueryID(context.Background(), func(id string) { ids = append(ids, id) }), func(line string) { logs = append(logs, line) })
+	if _, err := db.ExecContext(ctx, slowInsert(table, time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	inserted := len(logs)
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT count(*) FROM "+table).Scan(&count); err != nil || count != 1 {
+		t.Errorf("got %d rows, want 1, error: %v", count, err)
+	}
+	t.Logf("IDs: %q, %d and %d lines: %.1000q", ids, inserted, len(logs)-inserted, logs)
+	server := os.Getenv("SERVER")
+	if expected := map[bool]int{true: 0, false: 2}[server == "flink"]; len(ids) != expected {
+		t.Errorf("got the IDs %q", ids)
+	}
+	if len(ids) == 2 && server != "spark" && ids[0] == ids[1] { // In Spark it's the ID of the session
+		t.Error("the IDs are the same")
+	}
+	if hasLogs := server == "hive" || server == "kyuubi"; hasLogs != (len(logs) > 0) {
+		t.Errorf("got %d lines", len(logs))
+	}
+	if server == "hive" && !strings.Contains(strings.Join(logs, "\n"), ids[0]) {
+		t.Errorf("the ID %s isn't in the logs", ids[0])
+	}
+	if server == "impala" {
+		// There's no request for the ID, but its errors have it
+		err := db.QueryRowContext(WithSettings(ctx, map[string]string{"MEM_LIMIT": "1"}), "SELECT count(*) FROM "+table).Scan(&count)
+		if len(ids) != 3 || err == nil || !strings.Contains(err.Error(), ids[2]) {
+			t.Errorf("got the IDs %q, and they should be in the error: %v", ids, err)
+		}
+	}
+}
+
 func TestRealServerErrors(t *testing.T) {
 	db := openRealServer(t, nil)
 	_, err := db.Query("SELECT * FROM missing_table")

@@ -656,9 +656,9 @@ func TestFetchLogs(t *testing.T) {
 		t.Fatal(cursor.error())
 	}
 
-	logs := cursor.fetchLogs()
-	if logs == nil {
-		t.Fatal("Logs should not be nil")
+	logs, err := cursor.fetchLogs(context.Background())
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	if len(logs) == 0 {
@@ -674,12 +674,8 @@ func TestFetchLogs(t *testing.T) {
 
 func TestFetchLogsDuringExecution(t *testing.T) {
 	connection, cursor, tableName := prepareTable(t, 2, 1000)
-	// Buffered so we only have to read at end
-
-	logs := make(chan []string, 30)
-	defer close(logs)
-
-	cursor.Logs = logs
+	var logs []string
+	cursor.options.onLog = func(line string) { logs = append(logs, line) }
 	cursor.exec(context.Background(), fmt.Sprintf("SELECT * FROM %s", tableName))
 	if cursor.error() != nil {
 		t.Fatal(cursor.error())

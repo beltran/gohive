@@ -33,6 +33,10 @@ type fakeHive struct {
 	fetchSize      int64 // The one of the last request
 	asyncCalls     int
 	cancelCalls    int
+	infoCalls      int
+	settings       []map[string]string // The ones of each statement
+	serverTimeouts []int64             // The ones of each statement
+	logCalls       int
 
 	// How long the queries take. Like in Hive, a request that isn't async waits for the query.
 	queryTime time.Duration
@@ -48,6 +52,8 @@ type fakeHive struct {
 	onExecute     func(statement string, resp *hiveserver.TExecuteStatementResp)
 	onStatus      func(call int) *hiveserver.TGetOperationStatusResp
 	onFetch       func(call int) *hiveserver.TFetchResultsResp
+	onQueryID     func() (*hiveserver.TGetQueryIdResp, error)
+	onLogs        func(call int) *hiveserver.TFetchResultsResp
 	onMetadata    func() *hiveserver.TGetResultSetMetadataResp
 	// The status of the replies when cancelling or closing something
 	onCancel       func() *hiveserver.TStatus
@@ -111,10 +117,18 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 }
 
 func (f *fakeHive) GetInfo(ctx context.Context, req *hiveserver.TGetInfoReq) (*hiveserver.TGetInfoResp, error) {
+	f.read(func() { f.infoCalls++ })
 	if f.onInfo != nil {
 		return f.onInfo()
 	}
 	return infoWithStatus(okStatus()), nil
+}
+
+func (f *fakeHive) GetQueryId(ctx context.Context, req *hiveserver.TGetQueryIdReq) (*hiveserver.TGetQueryIdResp, error) {
+	if f.onQueryID != nil {
+		return f.onQueryID()
+	}
+	return &hiveserver.TGetQueryIdResp{QueryId: "hive_1"}, nil
 }
 
 func infoWithStatus(status *hiveserver.TStatus) *hiveserver.TGetInfoResp {
@@ -138,6 +152,8 @@ func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecut
 		f.asyncCalls++
 	}
 	f.statements = append(f.statements, req.Statement)
+	f.settings = append(f.settings, req.ConfOverlay)
+	f.serverTimeouts = append(f.serverTimeouts, req.QueryTimeout)
 	resp := &hiveserver.TExecuteStatementResp{
 		Status: okStatus(),
 		OperationHandle: &hiveserver.TOperationHandle{
@@ -208,6 +224,10 @@ func (f *fakeHive) GetResultSetMetadata(ctx context.Context, req *hiveserver.TGe
 func (f *fakeHive) FetchResults(ctx context.Context, req *hiveserver.TFetchResultsReq) (*hiveserver.TFetchResultsResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if req.FetchType == 1 && f.onLogs != nil {
+		f.logCalls++
+		return f.onLogs(f.logCalls), nil
+	}
 	f.fetchCalls++
 	f.fetchSize = req.MaxRows
 	if f.onFetch != nil {

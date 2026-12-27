@@ -95,12 +95,13 @@ func main() {
 }
 ```
 
-### 2. Unsupported Features
+### 2. Logs
 
-The following features from version 1.x are not supported at the moment in version 2.0:
+- `cursor.Logs` and `cursor.FetchLogs` are `gohive.WithLogs`, see the [README](README.md#settings-query-id-and-logs-of-a-statement).
 
-- Connection via Zookeeper
-- Log Fetching
+### 3. Unsupported Features
+
+Connecting via Zookeeper isn't supported at the moment in version 2.0.
 
 ## Migration Steps
 
