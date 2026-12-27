@@ -195,8 +195,8 @@ bash scripts/hive.sh stop
 ```
 The other modes are `binary-kerberos` and `http-kerberos`.
 
-The tests of `real_server_test.go` have to pass with every server. To run them with Hive or Spark:
+The tests of `real_server_test.go` have to pass with every server. To run them with Hive, Spark or Impala:
 ```
 bash scripts/servers.sh spark
 ```
-This only needs Docker and Go.
+This only needs Docker and Go. The images of Impala are only for amd64.

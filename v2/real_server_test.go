@@ -1,6 +1,6 @@
 package gohive
 
-// Tests that have to pass with every server, Hive and Spark. To run them:
+// Tests that have to pass with every server: Hive, Spark and Impala. To run them:
 //   bash scripts/servers.sh spark
 
 import (
@@ -40,13 +40,29 @@ func openRealServer(t *testing.T, change func(*Config)) *sql.DB {
 	return db
 }
 
+// impalaOptions makes Impala check after each row if the query was cancelled, and reply without rows after 100 ms if
+// there aren't any yet, instead of 10 seconds.
+func impalaOptions(config *Config) {
+	if os.Getenv("SERVER") == "impala" {
+		config.HiveConfiguration = map[string]string{"BATCH_SIZE": "1", "FETCH_ROWS_TIMEOUT_MS": "100"}
+	}
+}
+
 // slow is an expression that takes a while, so a statement with it isn't ready immediately.
 func slow(duration time.Duration) string {
+	if os.Getenv("SERVER") == "impala" {
+		return fmt.Sprintf("sleep(%d)", duration.Milliseconds())
+	}
 	return fmt.Sprintf("reflect('java.lang.Thread', 'sleep', CAST(%d AS BIGINT))", duration.Milliseconds())
 }
 
 // slowQuery returns one row.
 func slowQuery(duration time.Duration) string {
+	if os.Getenv("SERVER") == "impala" {
+		// It can only cancel between groups of rows, so one long sleep would have to end
+		rows := strings.Repeat(", (1)", int(duration/(100*time.Millisecond))-1)
+		return "SELECT count(sleep(100)) FROM (VALUES (1)" + rows + ") t"
+	}
 	return "SELECT count(a) FROM (SELECT " + slow(duration) + " AS a) t"
 }
 
@@ -171,7 +187,7 @@ func TestRealServerExecWaits(t *testing.T) {
 	}
 }
 
-// Each server replies something different to these statements.
+// Each server replies something different to these statements. Impala even returns a row.
 func TestRealServerQueryWithoutRows(t *testing.T) {
 	db := openRealServer(t, nil)
 	table := newTable(t, db)
@@ -197,7 +213,7 @@ func TestRealServerQueryWithoutRows(t *testing.T) {
 }
 
 func TestRealServerSlowQuery(t *testing.T) {
-	db := openRealServer(t, nil)
+	db := openRealServer(t, impalaOptions)
 	var count int
 	start := time.Now()
 	if err := db.QueryRow(slowQuery(2 * time.Second)).Scan(&count); err != nil {
@@ -209,7 +225,7 @@ func TestRealServerSlowQuery(t *testing.T) {
 }
 
 func TestRealServerContext(t *testing.T) {
-	db := openRealServer(t, nil)
+	db := openRealServer(t, impalaOptions)
 	db.SetMaxOpenConns(1)
 	table := newTable(t, db)
 	for name, run := range map[string]func(ctx context.Context) error{

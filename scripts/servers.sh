@@ -4,22 +4,24 @@
 # It starts the server in Docker and removes it at the end:
 #   scripts/servers.sh hive
 #   scripts/servers.sh spark [TAG]
+#   scripts/servers.sh impala [VERSION]   Its images are only for amd64, and they take several GB
 
 set -eu
 
 cd "$(dirname "$0")/.."
 
-SERVER=${1:-}
+export SERVER=${1:-}
+NETWORK=gohive-servers
 CONTAINERS=""
 FAILED=0
 
 function run() {
-    # run NAME ARGUMENTS_OF_DOCKER_RUN
+    # run NAME ARGUMENTS_OF_DOCKER_RUN. The other containers can connect to it by its name
     local name=$1
     shift
     docker rm -f -v "gohive-$name" > /dev/null 2>&1 || true
     CONTAINERS="$CONTAINERS gohive-$name"
-    docker run -d --name "gohive-$name" "$@" > /dev/null
+    docker run -d --name "gohive-$name" --network $NETWORK --network-alias "$name" "$@" > /dev/null
 }
 
 function wait_for() {
@@ -79,16 +81,35 @@ function spark() {
     run_tests 127.0.0.1:10001 NONE http
 }
 
+function impala() {
+    # Like docker/quickstart.yml in the repository of Impala. The tables are in a volume that all of them share.
+    local image="apache/impala:$1" logs="-redirect_stdout_stderr=false -logtostderr"
+    local shared="-v gohive-impala:/user/hive/warehouse -v $PWD/scripts/impala:/opt/impala/conf:ro"
+    docker volume rm -f gohive-impala > /dev/null
+    run metastore -v gohive-impala:/var/lib/hive -v gohive-impala:/user/hive/warehouse \
+        -v "$PWD/scripts/impala:/opt/hive/conf:ro" "$image-impala_quickstart_hms" hms
+    run statestored "$image-statestored" $logs
+    run catalogd $shared "$image-catalogd" $logs -hms_event_polling_interval_s=1
+    run impalad $shared -p 21050:21050 -p 28000:28000 "$image-impalad_coord_exec" $logs -mem_limit=4gb \
+        -default_query_options=default_file_format=parquet,default_transactional_type=insert_only
+    wait_for impalad 21050
+    wait_for impalad 28000
+    run_tests 127.0.0.1:21050 NOSASL binary
+    run_tests 127.0.0.1:28000 NONE http
+}
+
 case "$SERVER" in
-    hive|spark) ;;
-    *) sed -n '3,6p' "$0"; exit 1 ;;
+    hive|spark|impala) ;;
+    *) sed -n '3,7p' "$0"; exit 1 ;;
 esac
 
 trap stop EXIT
+docker network inspect $NETWORK > /dev/null 2>&1 || docker network create $NETWORK > /dev/null
 
 case "$SERVER" in
     hive) hive ;;
     spark) spark "${2:-3.5.10-scala}" ;;
+    impala) impala "${2:-4.5.3}" ;;
 esac
 
 exit $FAILED
