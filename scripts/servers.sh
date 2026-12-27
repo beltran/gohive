@@ -15,8 +15,15 @@ cd "$(dirname "$0")/.."
 export SERVER=${1:-}
 NETWORK=gohive-servers
 CONTAINERS=""
-JARS=""
 FAILED=0
+
+function pull() {
+    # All the images at the same time. If one fails, `docker run` tries it again and shows the error
+    local image
+    for image in "$@"; do
+        docker image inspect "$image" > /dev/null 2>&1 || docker pull -q "$image" > /dev/null 2>&1 &
+    done
+}
 
 function run() {
     # run NAME ARGUMENTS_OF_DOCKER_RUN. The other containers can connect to it by its name
@@ -43,11 +50,16 @@ function wait_for() {
 }
 
 function run_tests() {
-    # run_tests ADDRESS AUTH TRANSPORT
-    for module in . v2; do
-        echo "Testing $SERVER, module=$module, transport=$3"
-        (cd "$module" && SERVER_ADDRESS=$1 AUTH=$2 TRANSPORT=$3 go test -v -run "^TestRealServer") || FAILED=1
-    done
+    # run_tests ADDRESS AUTH TRANSPORT. Both modules at the same time, the output of v2 is shown at the end
+    export SERVER_ADDRESS=$1 AUTH=$2 TRANSPORT=$3
+    wait # for the compilation
+    (cd v2 && go test -v -run "^TestRealServer") > "$TEMPORARY/v2" 2>&1 &
+    local v2=$!
+    echo "Testing $SERVER, module=v1, transport=$3"
+    go test -v -run "^TestRealServer" || FAILED=1
+    wait $v2 || FAILED=1
+    echo "Testing $SERVER, module=v2, transport=$3"
+    cat "$TEMPORARY/v2"
 }
 
 function stop() {
@@ -60,9 +72,7 @@ function stop() {
     for container in $CONTAINERS; do
         docker rm -f -v "$container" > /dev/null 2>&1 || true
     done
-    if [ -n "$JARS" ]; then
-        rm -rf "$JARS"
-    fi
+    rm -rf "$TEMPORARY"
     if [ "$SERVER" = "hive" ] && [ -z "$CONTAINERS" ]; then
         bash scripts/hive.sh stop
     fi
@@ -109,15 +119,16 @@ function flink() {
     # Flink needs a metastore. The tables are in a volume that both share, and both write in it as root.
     local maven=https://repo1.maven.org/maven2/org/apache/flink lib=/opt/flink/lib warehouse=/opt/hive/data/warehouse
     local connector="flink-sql-connector-hive-3.1.3_2.12" hadoop="flink-shaded-hadoop-2-uber"
-    JARS=$(mktemp -d)
-    curl -fsSL --retry 3 -o "$JARS/hive.jar" "$maven/$connector/$1/$connector-$1.jar"
-    curl -fsSL --retry 3 -o "$JARS/hadoop.jar" "$maven/$hadoop/2.8.3-10.0/$hadoop-2.8.3-10.0.jar"
+    local image="flink:$1-scala_2.12-java8"
+    pull "$image"
+    curl -fsSL --retry 3 -o "$TEMPORARY/hive.jar" "$maven/$connector/$1/$connector-$1.jar"
+    curl -fsSL --retry 3 -o "$TEMPORARY/hadoop.jar" "$maven/$hadoop/2.8.3-10.0/$hadoop-2.8.3-10.0.jar"
     docker volume rm -f gohive-flink > /dev/null
     run metastore -u root -v gohive-flink:$warehouse -e SERVICE_NAME=metastore apache/hive:3.1.3
     wait_for metastore 9083
     run flink -p 10000:10000 -v gohive-flink:$warehouse -v "$PWD/scripts/flink:/opt/hive-conf:ro" \
-        -v "$JARS/hive.jar:$lib/hive.jar:ro" -v "$JARS/hadoop.jar:$lib/hadoop.jar:ro" \
-        --entrypoint bash "flink:$1-scala_2.12-java8" -c "bin/jobmanager.sh start &&
+        -v "$TEMPORARY/hive.jar:$lib/hive.jar:ro" -v "$TEMPORARY/hadoop.jar:$lib/hadoop.jar:ro" \
+        --entrypoint bash "$image" -c "bin/jobmanager.sh start &&
             bin/taskmanager.sh start -Dtaskmanager.numberOfTaskSlots=4 &&
             exec bin/sql-gateway.sh start-foreground -Dsql-gateway.endpoint.type=hiveserver2 \
                 -Dsql-gateway.endpoint.hiveserver2.catalog.hive-conf-dir=/opt/hive-conf"
@@ -130,6 +141,8 @@ function impala() {
     local image="apache/impala:$1" logs="-redirect_stdout_stderr=false -logtostderr"
     local shared="-v gohive-impala:/user/hive/warehouse -v $PWD/scripts/impala:/opt/impala/conf:ro"
     docker volume rm -f gohive-impala > /dev/null
+    pull "$image-impala_quickstart_hms" "$image-statestored" "$image-catalogd" "$image-impalad_coord_exec"
+    wait
     run metastore -v gohive-impala:/var/lib/hive -v gohive-impala:/user/hive/warehouse \
         -v "$PWD/scripts/impala:/opt/hive/conf:ro" "$image-impala_quickstart_hms" hms
     run statestored "$image-statestored" $logs
@@ -147,7 +160,12 @@ case "$SERVER" in
     *) sed -n '3,9p' "$0"; exit 1 ;;
 esac
 
+TEMPORARY=$(mktemp -d)
 trap stop EXIT
+# Compile while the server starts. If it fails, the tests show the error
+for module in . v2; do
+    (cd "$module" && go test -run "^$" > /dev/null 2>&1) &
+done
 docker network inspect $NETWORK > /dev/null 2>&1 || docker network create $NETWORK > /dev/null
 
 case "$SERVER" in

@@ -187,7 +187,7 @@ func TestRealServerRows(t *testing.T) {
 func TestRealServerExecWaits(t *testing.T) {
 	cursor := openRealServer(t, nil)
 	table := newTable(t, cursor)
-	mustExec(t, cursor, slowInsert(table, 2*time.Second))
+	mustExec(t, cursor, slowInsert(table, time.Second))
 	expectCount(t, cursor, table, 1)
 }
 
@@ -219,7 +219,7 @@ func TestRealServerSlowQuery(t *testing.T) {
 	cursor := openRealServer(t, impalaOptions)
 	for _, async := range []bool{false, true} {
 		start := time.Now()
-		cursor.Execute(background, slowQuery(2*time.Second), async)
+		cursor.Execute(background, slowQuery(time.Second), async)
 		if cursor.Err == nil && async && os.Getenv("SERVER") != "impala" {
 			cursor.WaitForCompletion(background) // Fetching before that is an error in the other servers
 		}
@@ -229,8 +229,8 @@ func TestRealServerSlowQuery(t *testing.T) {
 		if !cursor.HasMore(background) || cursor.Err != nil {
 			t.Errorf("async=%v: expected a row, error: %v", async, cursor.Err)
 		}
-		if elapsed := time.Since(start); elapsed < 2*time.Second {
-			t.Errorf("async=%v: it should take 2 seconds, not %v", async, elapsed)
+		if elapsed := time.Since(start); elapsed < time.Second {
+			t.Errorf("async=%v: it should take 1 second, not %v", async, elapsed)
 		}
 	}
 }
@@ -283,7 +283,7 @@ func TestRealServerErrors(t *testing.T) {
 }
 
 func TestRealServerDatabase(t *testing.T) {
-	const name = "real_server_database"
+	const name = "real_server_database_v1" // The tests of v2 run at the same time
 	mustExec(t, openRealServer(t, nil), "CREATE DATABASE IF NOT EXISTS "+name)
 	cursor := openRealServer(t, func(configuration *ConnectConfiguration) { configuration.Database = name })
 	mustExec(t, cursor, "SELECT current_database()")
