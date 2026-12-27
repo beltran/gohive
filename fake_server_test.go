@@ -32,6 +32,8 @@ type fakeHive struct {
 	logCalls       int
 	cancelCalls    int
 
+	// Called with the name of each request in binary mode, before processing it.
+	onRequest func(name string)
 	// Hooks to change the default behavior. They can be nil.
 	onOpenSession func(*hiveserver.TOpenSessionResp)
 	onExecute     func(statement string, resp *hiveserver.TExecuteStatementResp)
@@ -39,8 +41,17 @@ type fakeHive struct {
 	onFetch       func(call int) *hiveserver.TFetchResultsResp
 	onMetadata    func() *hiveserver.TGetResultSetMetadataResp
 	onLogs        func(call int, maxRows int64) *hiveserver.TFetchResultsResp
-	onCancel      func() *hiveserver.TStatus
-	onClose       func() *hiveserver.TStatus
+	// The status of the replies when cancelling or closing something
+	onCancel       func() *hiveserver.TStatus
+	onClose        func() *hiveserver.TStatus
+	onCloseSession func() *hiveserver.TStatus
+}
+
+func statusFrom(hook func() *hiveserver.TStatus) *hiveserver.TStatus {
+	if hook == nil {
+		return okStatus()
+	}
+	return hook()
 }
 
 func logLines(lines ...string) *hiveserver.TFetchResultsResp {
@@ -110,7 +121,7 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closedSessions++
-	return &hiveserver.TCloseSessionResp{Status: okStatus()}, nil
+	return &hiveserver.TCloseSessionResp{Status: statusFrom(f.onCloseSession)}, nil
 }
 
 func (f *fakeHive) ExecuteStatement(ctx context.Context, req *hiveserver.TExecuteStatementReq) (*hiveserver.TExecuteStatementResp, error) {
@@ -152,20 +163,14 @@ func (f *fakeHive) CloseOperation(ctx context.Context, req *hiveserver.TCloseOpe
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.openOperations--
-	if f.onClose != nil {
-		return &hiveserver.TCloseOperationResp{Status: f.onClose()}, nil
-	}
-	return &hiveserver.TCloseOperationResp{Status: okStatus()}, nil
+	return &hiveserver.TCloseOperationResp{Status: statusFrom(f.onClose)}, nil
 }
 
 func (f *fakeHive) CancelOperation(ctx context.Context, req *hiveserver.TCancelOperationReq) (*hiveserver.TCancelOperationResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelCalls++
-	if f.onCancel != nil {
-		return &hiveserver.TCancelOperationResp{Status: f.onCancel()}, nil
-	}
-	return &hiveserver.TCancelOperationResp{Status: okStatus()}, nil
+	return &hiveserver.TCancelOperationResp{Status: statusFrom(f.onCancel)}, nil
 }
 
 func (f *fakeHive) GetResultSetMetadata(ctx context.Context, req *hiveserver.TGetResultSetMetadataReq) (*hiveserver.TGetResultSetMetadataResp, error) {
@@ -220,10 +225,11 @@ func (f *fakeHive) read(fn func()) {
 // trackingListener keeps count of the connections the clients keep open.
 type trackingListener struct {
 	net.Listener
-	auth     string
-	mu       sync.Mutex
-	accepted int
-	open     int
+	transport string
+	auth      string
+	mu        sync.Mutex
+	accepted  int
+	open      int
 }
 
 type trackedConn struct {
@@ -266,7 +272,7 @@ func newTrackingListener(t *testing.T, address string) *trackingListener {
 		t.Skipf("can't listen on %s: %v", address, err)
 	}
 	t.Cleanup(func() { inner.Close() })
-	return &trackingListener{Listener: inner, auth: "NOSASL"}
+	return &trackingListener{Listener: inner, transport: "binary", auth: "NOSASL"}
 }
 
 func (l *trackingListener) port() int {
@@ -277,33 +283,57 @@ func (l *trackingListener) port() int {
 func (f *fakeHive) serveBinary(t *testing.T, address string) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, address)
-	processor := hiveserver.NewTCLIServiceProcessor(f)
+	listener.serve(func(conn net.Conn) {
+		f.reply(thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096))
+	})
+	return listener
+}
+
+// serve calls reply with each connection, and closes it afterwards.
+func (l *trackingListener) serve(reply func(conn net.Conn)) {
 	go func() {
 		for {
-			conn, err := listener.Accept()
+			conn, err := l.Accept()
 			if err != nil {
 				return
 			}
 			go func() {
 				defer conn.Close()
-				transport := thrift.NewTBufferedTransport(thrift.NewTSocketFromConnConf(conn, nil), 4096)
-				protocol := thrift.NewTBinaryProtocolConf(transport, nil)
-				for {
-					if ok, err := processor.Process(context.Background(), protocol, protocol); !ok || err != nil {
-						return
-					}
-				}
+				reply(conn)
 			}()
 		}
 	}()
-	return listener
+}
+
+// reply replies to the requests until the client closes the connection.
+func (f *fakeHive) reply(transport thrift.TTransport) {
+	processor := thrift.WrapProcessor(hiveserver.NewTCLIServiceProcessor(f), func(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {
+		return thrift.WrappedTProcessorFunction{Wrapped: func(ctx context.Context, seqID int32, in, out thrift.TProtocol) (bool, thrift.TException) {
+			if f.onRequest != nil {
+				f.onRequest(name)
+			}
+			return next.Process(ctx, seqID, in, out)
+		}}
+	})
+	protocol := thrift.NewTBinaryProtocolConf(transport, nil)
+	for {
+		if ok, err := processor.Process(context.Background(), protocol, protocol); !ok || err != nil {
+			return
+		}
+	}
+}
+
+// replySASL ends the negotiation of a client and replies to its requests.
+func (f *fakeHive) replySASL(conn net.Conn) {
+	writeSASL(conn, COMPLETE, "")
+	f.reply(thrift.NewTFramedTransportConf(thrift.NewTSocketFromConnConf(conn, nil), nil))
 }
 
 // serveHTTP serves HTTP mode. inspect, if set, is called with every request.
 func (f *fakeHive) serveHTTP(t *testing.T, inspect http.HandlerFunc) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, "127.0.0.1:0")
-	listener.auth = "NONE"
+	listener.transport, listener.auth = "http", "NONE"
 	handler := thrift.NewThriftHandlerFunc(hiveserver.NewTCLIServiceProcessor(f),
 		thrift.NewTBinaryProtocolFactoryConf(nil), thrift.NewTBinaryProtocolFactoryConf(nil))
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -346,7 +376,7 @@ func within(t *testing.T, timeout time.Duration, fn func()) {
 	}
 }
 
-// connect opens a connection to the server, it uses http mode if the server does.
+// connect opens a connection to the server.
 func (l *trackingListener) connect(t *testing.T, configuration *ConnectConfiguration) *Connection {
 	t.Helper()
 	conn, err := Connect("127.0.0.1", l.port(), l.auth, configuration)
@@ -365,9 +395,7 @@ func (l *trackingListener) cursor(t *testing.T) *Cursor {
 func (l *trackingListener) configuration() *ConnectConfiguration {
 	configuration := NewConnectConfiguration()
 	configuration.PollIntervalInMillis = 1
-	if l.auth == "NONE" {
-		configuration.TransportMode = "http"
-	}
+	configuration.TransportMode = l.transport
 	return configuration
 }
 

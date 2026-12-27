@@ -4,6 +4,7 @@ package gohive
 //   METASTORE_SKIP=1 go test .
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -17,13 +18,16 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,13 +362,15 @@ func TestDefaultsOfConfiguration(t *testing.T) {
 		"empty":         {},
 		"no fetch size": {TransportMode: "binary"},
 	} {
-		t.Run(name, func(t *testing.T) {
-			cursor := (&fakeHive{}).serveBinary(t, "127.0.0.1:0").connect(t, configuration).Cursor()
-			cursor.Exec(background, "SELECT id FROM t")
-			if !cursor.HasMore(background) || cursor.Err != nil {
-				t.Errorf("the rows weren't fetched, error: %v", cursor.Err)
-			}
-		})
+		for _, listener := range []*trackingListener{(&fakeHive{}).serveBinary(t, "127.0.0.1:0"), serveSASL(t, (&fakeHive{}).replySASL)} {
+			t.Run(name+" "+listener.auth, func(t *testing.T) {
+				cursor := listener.connect(t, configuration).Cursor()
+				cursor.Exec(background, "SELECT id FROM t")
+				if !cursor.HasMore(background) || cursor.Err != nil {
+					t.Errorf("the rows weren't fetched, error: %v", cursor.Err)
+				}
+			})
+		}
 	}
 }
 
@@ -407,6 +413,87 @@ func TestRowMapHasAllTheColumns(t *testing.T) {
 	}
 	if row := cursor.RowMap(background); cursor.Err != nil || !reflect.DeepEqual(row, expected) {
 		t.Errorf("expected %v, got %v, error: %v", expected, row, cursor.Err)
+	}
+}
+
+// The rows start with each of the types, because the first column is also used to know how many rows there are.
+func TestTypesAndNulls(t *testing.T) {
+	nulls := []byte{2} // The second row
+	for name, tc := range map[string]struct {
+		column   *hiveserver.TColumn
+		expected interface{}
+	}{
+		"binary":   {&hiveserver.TColumn{BinaryVal: &hiveserver.TBinaryColumn{Values: [][]byte{[]byte("ab"), {}}, Nulls: nulls}}, []byte("ab")},
+		"tinyint":  {&hiveserver.TColumn{ByteVal: &hiveserver.TByteColumn{Values: []int8{-8, 0}, Nulls: nulls}}, int8(-8)},
+		"smallint": {&hiveserver.TColumn{I16Val: &hiveserver.TI16Column{Values: []int16{-16, 0}, Nulls: nulls}}, int16(-16)},
+		"int":      {&hiveserver.TColumn{I32Val: &hiveserver.TI32Column{Values: []int32{-32, 0}, Nulls: nulls}}, int32(-32)},
+		"bigint":   {&hiveserver.TColumn{I64Val: &hiveserver.TI64Column{Values: []int64{-64, 0}, Nulls: nulls}}, int64(-64)},
+		"double":   {&hiveserver.TColumn{DoubleVal: &hiveserver.TDoubleColumn{Values: []float64{0.5, 0}, Nulls: nulls}}, 0.5},
+		"boolean":  {&hiveserver.TColumn{BoolVal: &hiveserver.TBoolColumn{Values: []bool{true, false}, Nulls: nulls}}, true},
+		"string":   {&hiveserver.TColumn{StringVal: &hiveserver.TStringColumn{Values: []string{"ab", ""}, Nulls: nulls}}, "ab"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+				return &hiveserver.TFetchResultsResp{Status: okStatus(), Results: &hiveserver.TRowSet{
+					Rows: []*hiveserver.TRow{}, Columns: []*hiveserver.TColumn{tc.column},
+				}}
+			}}
+			cursor := hive.serveBinary(t, "127.0.0.1:0").execute(t, "SELECT id FROM t")
+			for row, expected := range []interface{}{tc.expected, nil} {
+				if got := cursor.RowMap(background); cursor.Err != nil || !reflect.DeepEqual(got, map[string]interface{}{"id": expected}) {
+					t.Errorf("RowMap, row %d: got %v, want %v, error: %v", row, got, expected, cursor.Err)
+				}
+			}
+			// A pointer to a pointer is nil if the value is NULL. For the binary values []byte is enough.
+			dest := reflect.New(reflect.PointerTo(reflect.TypeOf(tc.expected)))
+			if name == "binary" {
+				dest = reflect.New(reflect.TypeOf(tc.expected))
+			}
+			for row, expected := range []interface{}{tc.expected, nil} {
+				cursor.FetchOne(background, dest.Interface())
+				var got interface{}
+				if !dest.Elem().IsNil() {
+					got = reflect.Indirect(dest.Elem()).Interface()
+				}
+				if cursor.Err != nil || !reflect.DeepEqual(got, expected) {
+					t.Errorf("FetchOne, row %d: got %v, want %v, error: %v", row, got, expected, cursor.Err)
+				}
+			}
+		})
+	}
+}
+
+// This is what's left of a column of a type that Thrift doesn't know. It can be any of them.
+func TestUnknownTypeOfColumn(t *testing.T) {
+	unknown, known := &hiveserver.TColumn{}, intRows(false, 1).Results.Columns[0]
+	_, err := getTotalRows([]*hiveserver.TColumn{unknown, known})
+	expectError(t, err, "Unrecognized column type")
+	for name, fetch := range map[string]func(*Cursor){
+		"RowMap":   func(cursor *Cursor) { cursor.RowMap(background) },
+		"FetchOne": func(cursor *Cursor) { cursor.FetchOne(background, nil, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cursor := &Cursor{queue: []*hiveserver.TColumn{known, unknown}, totalRows: 1, description: [][]string{{"a", ""}, {"b", ""}}}
+			fetch(cursor)
+			expectError(t, cursor.Err, "Empty column")
+		})
+	}
+}
+
+// Like in SELECT a.id, b.id FROM a JOIN b. The program has to know that the map doesn't have everything.
+func TestRowMapWithRepeatedColumns(t *testing.T) {
+	column := intRows(false, 1).Results.Columns[0]
+	cursor := &Cursor{queue: []*hiveserver.TColumn{column, column}, totalRows: 1, description: [][]string{{"id", "INT_TYPE"}, {"id", "INT_TYPE"}}}
+	var logs bytes.Buffer
+	previous := log.Writer()
+	log.SetOutput(&logs)
+	row := cursor.RowMap(background)
+	log.SetOutput(previous)
+	if cursor.Err != nil || len(row) != 1 || row["id"] != int32(1) {
+		t.Errorf("got %v, error: %v", row, cursor.Err)
+	}
+	if !strings.Contains(logs.String(), "please use the FetchOne API") {
+		t.Errorf("it should warn about the columns with the same name: %q", logs.String())
 	}
 }
 
@@ -528,6 +615,22 @@ func TestIncompleteResponses(t *testing.T) {
 			t.Errorf("the rows should be available, error: %v", cursor.Err)
 		}
 	})
+	t.Run("logs without results", func(t *testing.T) {
+		hive := &fakeHive{onLogs: func(int, int64) *hiveserver.TFetchResultsResp {
+			return &hiveserver.TFetchResultsResp{Status: okStatus()}
+		}}
+		cursor := hive.serveBinary(t, "127.0.0.1:0").execute(t, "SELECT id FROM t")
+		if logs := cursor.FetchLogs(); len(logs) != 0 || cursor.Err != nil {
+			t.Errorf("there aren't any logs, got %q, error: %v", logs, cursor.Err)
+		}
+	})
+	t.Run("no session", func(t *testing.T) {
+		hive := &fakeHive{onOpenSession: func(resp *hiveserver.TOpenSessionResp) { resp.SessionHandle = nil }}
+		listener := hive.serveBinary(t, "127.0.0.1:0")
+		_, err := Connect("127.0.0.1", listener.port(), listener.auth, listener.configuration())
+		expectError(t, err, "didn't return a session")
+		expectClosedSockets(t, listener)
+	})
 	t.Run("rejected session", func(t *testing.T) {
 		hive := &fakeHive{onOpenSession: func(resp *hiveserver.TOpenSessionResp) {
 			resp.Status, resp.SessionHandle = errorStatus("Connection limit per user reached"), nil
@@ -612,6 +715,91 @@ func TestRuntimeErrorIsHiveError(t *testing.T) {
 	if cursor.Err == nil || cursor.Err.Error() != tasks {
 		t.Errorf("the text of the error shouldn't change, got: %v", cursor.Err)
 	}
+}
+
+// The servers don't always use the same field to explain what happened
+func TestRuntimeErrorMessage(t *testing.T) {
+	const message = "it failed"
+	text := func(value string) *string { return &value }
+	for name, tc := range map[string]struct {
+		explain  func(resp *hiveserver.TGetOperationStatusResp)
+		expected string
+	}{
+		"message": {func(resp *hiveserver.TGetOperationStatusResp) { resp.ErrorMessage = text(message) }, message},
+		"without tasks": {func(resp *hiveserver.TGetOperationStatusResp) {
+			resp.TaskStatus, resp.ErrorMessage = text("[]"), text(message)
+		}, message},
+		"only the tasks":       {func(resp *hiveserver.TGetOperationStatusResp) { resp.TaskStatus = text(message) }, message},
+		"message of the reply": {func(resp *hiveserver.TGetOperationStatusResp) { resp.Status.ErrorMessage = text(message) }, message},
+		"nothing":              {func(*hiveserver.TGetOperationStatusResp) {}, "gohive: operation in state (TIMEDOUT_STATE) without task status or error message"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hive := &fakeHive{onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+				resp := operationInState(hiveserver.TOperationState_TIMEDOUT_STATE)
+				tc.explain(resp)
+				return resp
+			}}
+			cursor := hive.serveBinary(t, "127.0.0.1:0").cursor(t)
+			cursor.Exec(background, "INSERT INTO t VALUES (1)")
+			hiveError, ok := cursor.Err.(HiveError)
+			if !ok || hiveError.Message != tc.expected || hiveError.Error() != tc.expected {
+				t.Errorf("expected a HiveError with %q, got %T: %v", tc.expected, cursor.Err, cursor.Err)
+			}
+		})
+	}
+}
+
+// The programs only see an error if it's in Err
+func TestServerClosesTheConnection(t *testing.T) {
+	exec := func(cursor *Cursor) { cursor.Exec(background, "SELECT id FROM t") }
+	execWithLogs := func(cursor *Cursor) {
+		cursor.Logs = make(chan []string, 10)
+		exec(cursor)
+	}
+	for name, tc := range map[string]struct {
+		request string
+		call    func(*Cursor)
+		running bool
+	}{
+		"Exec":                          {"ExecuteStatement", exec, false},
+		"Exec, waiting":                 {"GetOperationStatus", exec, false},
+		"Exec, logs while it's running": {"FetchResults", execWithLogs, true},
+		"Exec, logs when it finishes":   {"FetchResults", execWithLogs, false},
+		"Poll":                          {"GetOperationStatus", func(cursor *Cursor) { cursor.Poll(true) }, false},
+		"HasMore":                       {"FetchResults", func(cursor *Cursor) { cursor.HasMore(background) }, false},
+		"FetchLogs":                     {"FetchResults", func(cursor *Cursor) { cursor.FetchLogs() }, false},
+		"Description":                   {"GetResultSetMetadata", func(cursor *Cursor) { cursor.Description() }, false},
+		"Cancel":                        {"CancelOperation", (*Cursor).Cancel, false},
+		"Close":                         {"CloseOperation", (*Cursor).Close, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var closes atomic.Bool
+			hive := &fakeHive{onRequest: func(request string) {
+				if request == tc.request && closes.Load() {
+					runtime.Goexit() // It closes the connection
+				}
+			}}
+			hive.onStatus = func(int) *hiveserver.TGetOperationStatusResp {
+				if tc.running && closes.Load() {
+					return operationInState(hiveserver.TOperationState_RUNNING_STATE)
+				}
+				return operationInState(hiveserver.TOperationState_FINISHED_STATE)
+			}
+			listener := hive.serveBinary(t, "127.0.0.1:0")
+			cursor := listener.execute(t, "SELECT id FROM t")
+			closes.Store(true)
+			within(t, 3*time.Second, func() { tc.call(cursor) })
+			expectError(t, cursor.Err, "EOF")
+			if cursor.conn.Close() == nil {
+				t.Error("the session can't be closed, it should be an error")
+			}
+		})
+	}
+	t.Run("Connect", func(t *testing.T) {
+		listener := (&fakeHive{onRequest: func(string) { runtime.Goexit() }}).serveBinary(t, "127.0.0.1:0")
+		_, err := Connect("127.0.0.1", listener.port(), listener.auth, listener.configuration())
+		expectError(t, err, "EOF")
+	})
 }
 
 // --- Contexts ---
@@ -836,7 +1024,37 @@ func TestConnectionReleasesSockets(t *testing.T) {
 				}
 			})
 		})
+		t.Run(name+" when the session can't be closed", func(t *testing.T) {
+			listener := serve(&fakeHive{onCloseSession: func() *hiveserver.TStatus { return errorStatus("can't delete the directory") }})
+			expectError(t, listener.connect(t, listener.configuration()).Close(), "can't delete the directory")
+			expectClosedSockets(t, listener)
+		})
 	}
+	t.Run("the server rejects the credentials", func(t *testing.T) {
+		listener := serveSASL(t, func(conn net.Conn) {
+			writeSASL(conn, BAD, "wrong password")
+			io.Copy(io.Discard, conn) // Until the client closes it
+		})
+		_, err := Connect("127.0.0.1", listener.port(), listener.auth, listener.configuration())
+		expectError(t, err, "wrong password")
+		expectClosedSockets(t, listener)
+	})
+}
+
+func TestServerCannotBeReached(t *testing.T) {
+	listener := newTrackingListener(t, "127.0.0.1:0")
+	listener.Close()
+	for _, transport := range []string{"binary", "http"} {
+		t.Run(transport, func(t *testing.T) {
+			listener.transport = transport
+			_, err := Connect("127.0.0.1", listener.port(), listener.auth, listener.configuration())
+			expectError(t, err, "connection refused")
+		})
+	}
+	t.Run("metastore", func(t *testing.T) {
+		_, err := ConnectToMetastore("127.0.0.1", listener.port(), "NONE", nil)
+		expectError(t, err, "connection refused")
+	})
 }
 
 func TestInvalidConfigurationReturnsError(t *testing.T) {
@@ -859,6 +1077,12 @@ func TestInvalidConfigurationReturnsError(t *testing.T) {
 			expectError(t, err)
 		})
 	}
+	t.Run("host in http mode", func(t *testing.T) {
+		configuration := NewConnectConfiguration()
+		configuration.TransportMode = "http"
+		_, err := Connect("my host", 10000, "NONE", configuration)
+		expectError(t, err, "invalid character")
+	})
 	t.Run("sasl mechanism", func(t *testing.T) {
 		_, err := NewTSaslTransport(thrift.NewTMemoryBuffer(), "localhost", "WRONG", nil, DEFAULT_MAX_LENGTH)
 		expectError(t, err)
@@ -957,6 +1181,20 @@ func TestHTTPRequests(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestHTTPConnectTimeout(t *testing.T) {
+	configuration := NewConnectConfiguration()
+	configuration.TransportMode = "http"
+	configuration.ConnectTimeout = 50 * time.Millisecond
+	configuration.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		<-ctx.Done() // Like a server that doesn't answer
+		return nil, ctx.Err()
+	}
+	within(t, 3*time.Second, func() {
+		_, err := Connect("127.0.0.1", 10000, "NONE", configuration)
+		expectError(t, err, "deadline exceeded")
+	})
 }
 
 func TestHTTPCookies(t *testing.T) {
@@ -1154,23 +1392,17 @@ func TestTLS(t *testing.T) {
 
 // --- SASL ---
 
-const saslComplete = 5
-
-// serveSASL accepts one connection, reads the first messages of the client and calls reply.
-func serveSASL(t *testing.T, reply func(conn net.Conn)) thrift.TTransport {
+// serveSASL reads the first messages of each client and calls reply.
+func serveSASL(t *testing.T, reply func(conn net.Conn)) *trackingListener {
 	t.Helper()
 	listener := newTrackingListener(t, "127.0.0.1:0")
-	go func() {
-		conn, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer conn.Close()
+	listener.auth = "NONE"
+	listener.serve(func(conn net.Conn) {
 		readSASL(conn)
 		readSASL(conn)
 		reply(conn)
-	}()
-	return thrift.NewTSocketConf(listener.Addr().String(), nil)
+	})
+	return listener
 }
 
 func readSASL(conn net.Conn) string {
@@ -1191,7 +1423,8 @@ func writeSASL(conn net.Conn, status byte, body string) {
 func openSASL(t *testing.T, mechanism string, reply func(conn net.Conn)) error {
 	t.Helper()
 	configuration := map[string]string{"service": "hive", "username": "user", "password": "secret"}
-	transport, err := NewTSaslTransport(serveSASL(t, reply), "default", mechanism, configuration, DEFAULT_MAX_LENGTH)
+	socket := thrift.NewTSocketConf(serveSASL(t, reply).Addr().String(), nil)
+	transport, err := NewTSaslTransport(socket, "default", mechanism, configuration, DEFAULT_MAX_LENGTH)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1220,8 +1453,8 @@ func TestSaslNegotiation(t *testing.T) {
 	t.Run("DIGEST-MD5", func(t *testing.T) {
 		digest := func(respond func(rspauth string) string) error {
 			return openSASL(t, "DIGEST-MD5", func(conn net.Conn) {
-				writeSASL(conn, OK, `realm="default",nonce="abc",qop="auth",charset=utf-8,algorithm=md5-sess`)
-				writeSASL(conn, saslComplete, "rspauth="+respond(digestResponse(readSASL(conn))))
+				writeSASL(conn, OK, digestChallenge)
+				writeSASL(conn, COMPLETE, "rspauth="+respond(digestResponse(readSASL(conn))))
 			})
 		}
 		if err := digest(func(rspauth string) string { return rspauth }); err != nil {
@@ -1229,7 +1462,35 @@ func TestSaslNegotiation(t *testing.T) {
 		}
 		expectError(t, digest(func(string) string { return "wrong" }), "authenticate failed")
 	})
+	t.Run("DIGEST-MD5 with a server that doesn't know the password", func(t *testing.T) {
+		expectError(t, openSASL(t, "DIGEST-MD5", func(conn net.Conn) {
+			writeSASL(conn, OK, digestChallenge)
+			readSASL(conn)
+			writeSASL(conn, OK, "rspauth=wrong")
+		}), "authenticate failed")
+		expectError(t, openSASL(t, "DIGEST-MD5", func(conn net.Conn) { writeSASL(conn, COMPLETE, "") }), "erroneously indicated")
+	})
 }
+
+func TestDigestMD5(t *testing.T) {
+	hive := &fakeHive{}
+	listener := serveSASL(t, func(conn net.Conn) {
+		writeSASL(conn, OK, digestChallenge)
+		writeSASL(conn, OK, "rspauth="+digestResponse(readSASL(conn)))
+		readSASL(conn)
+		hive.replySASL(conn)
+	})
+	listener.auth = "DIGEST-MD5"
+	configuration := listener.configuration()
+	configuration.Username, configuration.Password = "user", "secret"
+	cursor := listener.connect(t, configuration).Cursor()
+	cursor.Exec(background, "SELECT id FROM t")
+	if !cursor.HasMore(background) || cursor.Err != nil {
+		t.Errorf("the rows weren't fetched, error: %v", cursor.Err)
+	}
+}
+
+const digestChallenge = `realm="default",nonce="abc",qop="auth",charset=utf-8,algorithm=md5-sess`
 
 // digestResponse is what the server sends to prove that it also knows the password, see RFC 2831.
 func digestResponse(request string) string {

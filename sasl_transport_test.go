@@ -1,8 +1,11 @@
 package gohive
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"io"
+	"strings"
 	"testing"
 
 	"github.com/apache/thrift/lib/go/thrift"
@@ -52,6 +55,80 @@ func TestSaslTransportThrift(t *testing.T) {
 	TransportTest(t, trans, trans)
 	if trans.RemainingBytes() != 0 {
 		t.Fatal("Expected 0 remaining bytes but found: ", trans.RemainingBytes())
+	}
+}
+
+// faultySocket is a socket that fails in one of the calls to it, the first one is 1.
+type faultySocket struct {
+	replies bytes.Buffer // What the server sends
+	open    bool
+	calls   int
+	fails   int
+}
+
+var errFaultySocket = errors.New("faulty socket")
+
+func (s *faultySocket) call() error {
+	s.calls++
+	if s.calls == s.fails {
+		return errFaultySocket
+	}
+	return nil
+}
+
+func (s *faultySocket) Read(buf []byte) (int, error) {
+	if err := s.call(); err != nil {
+		return 0, err
+	}
+	return s.replies.Read(buf)
+}
+
+func (s *faultySocket) Write(buf []byte) (int, error)   { return len(buf), s.call() }
+func (s *faultySocket) Flush(ctx context.Context) error { return s.call() }
+func (s *faultySocket) Close() error                    { return nil }
+func (s *faultySocket) IsOpen() bool                    { return s.open }
+func (s *faultySocket) RemainingBytes() uint64          { return uint64(s.replies.Len()) }
+
+func (s *faultySocket) Open() error {
+	s.open = true
+	return s.call()
+}
+
+// If one of the errors is lost the client keeps waiting, or takes something else for the reply.
+func TestSaslTransportErrors(t *testing.T) {
+	// exchange sends a request and returns its reply, after a negotiation that needs a second message
+	exchange := func(socket *faultySocket, maxLength uint32) (string, error) {
+		socket.replies.Write([]byte{OK, 0, 0, 0, 1, '?', COMPLETE, 0, 0, 0, 0})
+		socket.replies.WriteString("\x00\x00\x00\x05reply")
+		transport, err := NewTSaslTransport(socket, "localhost", "PLAIN", map[string]string{"username": "user", "password": "secret"}, maxLength)
+		if err != nil {
+			return "", err
+		}
+		if err := transport.Open(); err != nil {
+			return "", err
+		}
+		if _, err := transport.Write([]byte("request")); err != nil {
+			return "", err
+		}
+		if err := transport.Flush(context.Background()); err != nil {
+			return "", err
+		}
+		reply := make([]byte, 5)
+		_, err = io.ReadFull(transport, reply)
+		return string(reply), err
+	}
+
+	working := &faultySocket{}
+	if reply, err := exchange(working, 5); err != nil || reply != "reply" {
+		t.Fatalf("got %q, error: %v", reply, err)
+	}
+	for i := 1; i <= working.calls; i++ {
+		if _, err := exchange(&faultySocket{fails: i}, 5); !errors.Is(err, errFaultySocket) {
+			t.Errorf("the call %d of %d to the socket failed, but the error is: %v", i, working.calls, err)
+		}
+	}
+	if _, err := exchange(&faultySocket{}, 4); err == nil || !strings.Contains(err.Error(), "MaxSize") {
+		t.Errorf("the error should say how to change the maximum: %v", err)
 	}
 }
 

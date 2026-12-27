@@ -64,7 +64,10 @@ function binaryNone() {
     # Tests with binary transport and none authentication
     bash scripts/hive.sh start binary-none
     export TRANSPORT="binary" AUTH="NONE" SSL="0" METASTORE_SKIP="1"
-    run_tests "integration" c TestFetchDatabase TestSQLShowDatabases
+    # The only phase that isn't built with Kerberos. The tests of NULLs run here because in the
+    # first one the metastore is in another container, so dropping a table doesn't delete its rows.
+    local tests="TestKerberosIsNotBuilt|TestTypesWithNulls|TestRowMapAllTypesWithNull"
+    run_tests "integration" c "TestFetchDatabase|$tests" "TestSQLShowDatabases|$tests"
 }
 
 function join_coverage() {
