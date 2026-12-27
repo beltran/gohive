@@ -1,6 +1,6 @@
 package gohive
 
-// Tests that have to pass with every server: Hive, Spark and Impala. To run them:
+// Tests that have to pass with every server: Hive, Spark, Kyuubi and Impala. To run them:
 //   bash scripts/servers.sh spark
 
 import (
