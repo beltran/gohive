@@ -147,6 +147,37 @@ func TestRealServerTypes(t *testing.T) {
 	}
 }
 
+func TestRealServerColumnSizes(t *testing.T) {
+	rows, err := openRealServer(t, nil).Query("SELECT CAST('1' AS DECIMAL(10,2)), CAST('a' AS VARCHAR(20)), CAST('a' AS CHAR(3)), CAST('a' AS STRING), 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasPrecision, varchar, char := true, int64(20), int64(3)
+	switch os.Getenv("SERVER") {
+	case "spark", "kyuubi":
+		varchar, char = math.MaxInt64, math.MaxInt64 // They are STRING
+	case "flink":
+		hasPrecision, varchar = false, 1 // The length of 'a'
+	}
+	precision, scale, ok := columns[0].DecimalSize()
+	if ok != hasPrecision || (ok && (precision != 10 || scale != 2)) {
+		t.Errorf("DECIMAL(10,2): got precision %d and scale %d, %v", precision, scale, ok)
+	}
+	for i, expected := range map[int]int64{1: varchar, 2: char, 3: math.MaxInt64} {
+		if length, ok := columns[i].Length(); !ok || length != expected {
+			t.Errorf("column %d: got length %d, want %d, %v", i, length, expected, ok)
+		}
+	}
+	if length, ok := columns[4].Length(); ok {
+		t.Errorf("INT: got length %d", length)
+	}
+}
+
 // The rows need several requests.
 func TestRealServerRows(t *testing.T) {
 	const total = 2500

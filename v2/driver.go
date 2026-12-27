@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strings"
 	"time"
+
+	"github.com/beltran/gohive/v2/hiveserver"
 )
 
 // Driver is the interface that must be implemented by a database driver.
@@ -93,6 +96,9 @@ var (
 
 	_ driver.StmtExecContext  = (*sqlStatement)(nil)
 	_ driver.StmtQueryContext = (*sqlStatement)(nil)
+
+	_ driver.RowsColumnTypePrecisionScale = (*rows)(nil)
+	_ driver.RowsColumnTypeLength         = (*rows)(nil)
 )
 
 func namedValues(args []driver.Value) []driver.NamedValue {
@@ -287,6 +293,7 @@ type rows struct {
 	cursor           *cursor
 	ctx              context.Context
 	description      [][]string
+	typeQualifiers   []map[string]*hiveserver.TTypeQualifierValue
 	descriptionErr   error
 	descriptionValid bool
 }
@@ -303,6 +310,7 @@ func (r *rows) loadDescription() {
 	}
 	r.cursor.Err = nil
 	r.description = r.cursor.description(r.ctx)
+	r.typeQualifiers = r.cursor.typeQualifiers
 	r.descriptionErr = r.cursor.Err
 }
 
@@ -443,6 +451,41 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 		return ""
 	}
 	return strings.TrimSuffix(r.description[index][1], "_TYPE")
+}
+
+// ColumnTypePrecisionScale returns the precision and the scale of a DECIMAL, ok is false for the other types.
+func (r *rows) ColumnTypePrecisionScale(index int) (precision, scale int64, ok bool) {
+	precision, ok = r.typeQualifier(index, hiveserver.PRECISION)
+	scale, _ = r.typeQualifier(index, hiveserver.SCALE)
+	return precision, scale, ok
+}
+
+// ColumnTypeLength returns the maximum length of a VARCHAR or a CHAR, and math.MaxInt64 for a STRING or a BINARY because
+// they don't have one. ok is false for the other types.
+func (r *rows) ColumnTypeLength(index int) (length int64, ok bool) {
+	switch r.ColumnTypeDatabaseTypeName(index) {
+	case "VARCHAR", "CHAR":
+		if length, ok = r.typeQualifier(index, hiveserver.CHARACTER_MAXIMUM_LENGTH); ok {
+			return length, true
+		}
+		return math.MaxInt64, true
+	case "STRING", "BINARY":
+		return math.MaxInt64, true
+	}
+	return 0, false
+}
+
+// typeQualifier returns a number of the type of a column, like the 10 of a VARCHAR(10). ok is false if it doesn't have it.
+func (r *rows) typeQualifier(index int, name string) (value int64, ok bool) {
+	r.loadDescription()
+	if index >= len(r.typeQualifiers) {
+		return 0, false
+	}
+	qualifier := r.typeQualifiers[index][name]
+	if qualifier == nil || qualifier.I32Value == nil {
+		return 0, false
+	}
+	return int64(*qualifier.I32Value), true
 }
 
 func init() {

@@ -3,6 +3,7 @@ package gohive
 import (
 	"database/sql"
 	"database/sql/driver"
+	"math"
 	"net/url"
 	"reflect"
 	"testing"
@@ -11,14 +12,18 @@ import (
 	"github.com/beltran/gohive/v2/hiveserver"
 )
 
-// columnsOf returns the reply that describes columns with these types, named "a", "b"...
+// columnsOf returns the reply that describes columns with these types, named "a", "b"... nil is an array.
 func columnsOf(types ...*hiveserver.TPrimitiveTypeEntry) *hiveserver.TGetResultSetMetadataResp {
 	schema := &hiveserver.TTableSchema{}
 	for i, columnType := range types {
+		entry := &hiveserver.TTypeEntry{PrimitiveEntry: columnType}
+		if columnType == nil {
+			entry.ArrayEntry = &hiveserver.TArrayTypeEntry{}
+		}
 		schema.Columns = append(schema.Columns, &hiveserver.TColumnDesc{
 			ColumnName: string(rune('a' + i)),
 			Position:   int32(i + 1),
-			TypeDesc:   &hiveserver.TTypeDesc{Types: []*hiveserver.TTypeEntry{{PrimitiveEntry: columnType}}},
+			TypeDesc:   &hiveserver.TTypeDesc{Types: []*hiveserver.TTypeEntry{entry}},
 		})
 	}
 	return &hiveserver.TGetResultSetMetadataResp{Status: okStatus(), Schema: schema}
@@ -93,6 +98,62 @@ func TestParseTime(t *testing.T) {
 		var value time.Time
 		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))+"&parseTime=true")
 		expectError(t, db.QueryRow("SELECT a FROM t").Scan(&value), expected)
+	}
+}
+
+// typeWith returns a type with qualifiers.
+func typeWith(columnType hiveserver.TTypeId, qualifiers map[string]int32) *hiveserver.TPrimitiveTypeEntry {
+	entry := &hiveserver.TPrimitiveTypeEntry{Type: columnType, TypeQualifiers: hiveserver.NewTTypeQualifiers()}
+	entry.TypeQualifiers.Qualifiers = map[string]*hiveserver.TTypeQualifierValue{}
+	for name, value := range qualifiers {
+		entry.TypeQualifiers.Qualifiers[name] = &hiveserver.TTypeQualifierValue{I32Value: &value}
+	}
+	return entry
+}
+
+func TestColumnSizes(t *testing.T) {
+	const unlimited = math.MaxInt64
+	types := []struct {
+		entry                    *hiveserver.TPrimitiveTypeEntry
+		precision, scale, length int64 // -1 if it doesn't have it
+	}{
+		{typeWith(hiveserver.TTypeId_DECIMAL_TYPE, map[string]int32{"precision": 10, "scale": 2}), 10, 2, -1},
+		{typeWith(hiveserver.TTypeId_DECIMAL_TYPE, map[string]int32{"precision": 38, "scale": 0}), 38, 0, -1},
+		{typeWith(hiveserver.TTypeId_VARCHAR_TYPE, map[string]int32{"characterMaximumLength": 20}), -1, -1, 20},
+		{typeWith(hiveserver.TTypeId_CHAR_TYPE, map[string]int32{"characterMaximumLength": 3}), -1, -1, 3},
+		{typeWith(hiveserver.TTypeId_VARCHAR_TYPE, nil), -1, -1, unlimited},
+		{&hiveserver.TPrimitiveTypeEntry{Type: hiveserver.TTypeId_STRING_TYPE}, -1, -1, unlimited},
+		{typeWith(hiveserver.TTypeId_STRING_TYPE, map[string]int32{"characterMaximumLength": math.MaxInt32}), -1, -1, unlimited}, // Flink
+		{&hiveserver.TPrimitiveTypeEntry{Type: hiveserver.TTypeId_BINARY_TYPE}, -1, -1, unlimited},
+		{&hiveserver.TPrimitiveTypeEntry{Type: hiveserver.TTypeId_DECIMAL_TYPE}, -1, -1, -1},
+		{&hiveserver.TPrimitiveTypeEntry{Type: hiveserver.TTypeId_INT_TYPE}, -1, -1, -1},
+		{nil, -1, -1, -1},
+	}
+	hive := &fakeHive{onMetadata: func() *hiveserver.TGetResultSetMetadataResp {
+		var entries []*hiveserver.TPrimitiveTypeEntry
+		for _, column := range types {
+			entries = append(entries, column.entry)
+		}
+		return columnsOf(entries...)
+	}}
+	rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT * FROM t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, column := range types {
+		precision, scale, isDecimal := columns[i].DecimalSize()
+		if isDecimal != (column.precision >= 0) || (isDecimal && (precision != column.precision || scale != column.scale)) {
+			t.Errorf("column %d: got precision %d and scale %d, %v", i, precision, scale, isDecimal)
+		}
+		length, hasLength := columns[i].Length()
+		if hasLength != (column.length >= 0) || (hasLength && length != column.length) {
+			t.Errorf("column %d: got length %d, %v", i, length, hasLength)
+		}
 	}
 }
 

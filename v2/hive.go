@@ -542,6 +542,9 @@ type cursor struct {
 	descriptionData [][]string
 	modifiedRows    *int64 // How many rows the statement has changed, nil if the server hasn't said it
 
+	// The numbers of the types of the columns, like the 10 of a VARCHAR(10). It's filled with descriptionData.
+	typeQualifiers []map[string]*hiveserver.TTypeQualifierValue
+
 	// Caller is responsible for managing this channel
 	Logs chan<- []string
 }
@@ -1212,11 +1215,15 @@ func (c *cursor) description(ctx context.Context) [][]string {
 		return nil
 	}
 	m := make([][]string, len(metaResponse.Schema.Columns))
+	c.typeQualifiers = make([]map[string]*hiveserver.TTypeQualifierValue, len(m))
 	for i, column := range metaResponse.Schema.Columns {
 		m[i] = []string{column.ColumnName, ""}
 		for _, typeDesc := range column.TypeDesc.Types {
 			if typeDesc.PrimitiveEntry != nil {
 				m[i][1] = typeDesc.PrimitiveEntry.Type.String()
+				if qualifiers := typeDesc.PrimitiveEntry.TypeQualifiers; qualifiers != nil {
+					c.typeQualifiers[i] = qualifiers.Qualifiers
+				}
 			}
 		}
 	}
