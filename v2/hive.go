@@ -1,6 +1,7 @@
 package gohive
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -92,6 +93,8 @@ type connectConfiguration struct {
 	HttpTimeout          time.Duration
 	DialContext          dialContextFunc
 	DisableKeepAlives    bool
+	ParseTime            bool
+	Loc                  *time.Location
 	// Maximum length of the data in bytes. Used for SASL.
 	MaxSize uint32
 }
@@ -110,36 +113,42 @@ func newConnectConfiguration() *connectConfiguration {
 		TLSConfig:            nil,
 		ZookeeperNamespace:   zookeeperDefaultNamespace,
 		MaxSize:              defaultMaxLength,
+		Loc:                  time.UTC,
 	}
 }
 
-// setSizes keeps the default of the ones that aren't set
-func (c *connectConfiguration) setSizes(fetchSize int64, maxSize uint32) {
-	if fetchSize > 0 {
-		c.FetchSize = fetchSize
-	}
-	if maxSize > 0 {
-		c.MaxSize = maxSize
-	}
-}
-
-// hiveError represents an error surfaced from Hive. We attach the specific Error code along with the usual message.
-type hiveError struct {
-	error
-
-	// Simple error message, without the full stack trace. Surfaced from Thrift.
+// HiveError is an error that the server replied to a request. errors.As finds it in the errors of the driver:
+//
+//	var hiveErr gohive.HiveError
+//	if errors.As(err, &hiveErr) && hiveErr.SQLState == "42S02" {
+//		// The table doesn't exist
+//	}
+type HiveError struct {
+	// Message is the one of the server, without its stack trace.
 	Message string
-	// See https://github.com/apache/hive/blob/master/common/src/java/org/apache/hadoop/hive/ql/ErrorMsg.java for info about error codes
+	// ErrorCode is the code of Hive, for example 10001 if a table doesn't exist. Spark always sends 0. They are listed in
+	// https://github.com/apache/hive/blob/master/common/src/java/org/apache/hadoop/hive/ql/ErrorMsg.java
 	ErrorCode int
+	// SQLState is a code of five characters. It can be empty, and the servers don't always agree: if a table doesn't
+	// exist it's 42S02 in Hive and 42P01 in Spark.
+	SQLState string
+
+	text string
+}
+
+// Error returns a text with all the fields.
+func (e HiveError) Error() string {
+	return cmp.Or(e.text, e.Message)
 }
 
 // newStatusError returns the error for a response with an unsuccessful status
 func newStatusError(message string, status *hiveserver.TStatus) error {
 	status = safeStatus(status)
-	return hiveError{
-		error:     errors.New(message + ": " + statusString(status)),
+	return HiveError{
 		Message:   status.GetErrorMessage(),
 		ErrorCode: int(status.GetErrorCode()),
+		SQLState:  status.GetSqlState(),
+		text:      message + ": " + statusString(status),
 	}
 }
 
@@ -497,9 +506,10 @@ func getHTTPClient(configuration *connectConfiguration) (httpClient *http.Client
 		httpClient = &http.Client{
 			Timeout: configuration.HttpTimeout,
 			Transport: &http.Transport{
-				TLSClientConfig:   tlsConfiguration(configuration),
-				DialContext:       configuration.dial,
-				DisableKeepAlives: configuration.DisableKeepAlives,
+				TLSClientConfig:     tlsConfiguration(configuration),
+				TLSHandshakeTimeout: configuration.ConnectTimeout,
+				DialContext:         configuration.dial,
+				DisableKeepAlives:   configuration.DisableKeepAlives,
 			},
 		}
 		protocol = "https"
@@ -531,6 +541,10 @@ type cursor struct {
 	newData         bool
 	Err             error
 	descriptionData [][]string
+	modifiedRows    *int64 // How many rows the statement has changed, nil if the server hasn't said it
+
+	// The numbers of the types of the columns, like the 10 of a VARCHAR(10). It's filled with descriptionData.
+	typeQualifiers []map[string]*hiveserver.TTypeQualifierValue
 
 	// Caller is responsible for managing this channel
 	Logs chan<- []string
@@ -551,7 +565,7 @@ func (c *cursor) execute(ctx context.Context, query string) {
 		return
 	}
 
-	if canEnd(ctx) {
+	if c.conn.isAsync(ctx) {
 		if err := c.waitForCompletion(ctx); err != nil {
 			// The caller won't get anything to close, so the operation has to be closed here
 			c.resetState(ctx)
@@ -590,9 +604,10 @@ func (c *cursor) handleDoneContext(ctx context.Context) {
 	c.state = _FINISHED
 }
 
-// canEnd returns whether the context has a deadline or can be cancelled
-func canEnd(ctx context.Context) bool {
-	return ctx.Done() != nil
+// isAsync returns whether the server should reply as soon as a statement starts, instead of when it finishes. It's
+// needed if the context can end, to cancel the statement, and if there's a timeout for each request.
+func (c *connection) isAsync(ctx context.Context) bool {
+	return ctx.Done() != nil || c.configuration.SocketTimeout > 0 || c.configuration.HttpTimeout > 0
 }
 
 // withGracePeriod returns a context that ends some time after ctx does, for the requests that ctx shouldn't
@@ -604,7 +619,7 @@ func withGracePeriod(ctx context.Context, period time.Duration) (extended contex
 }
 
 // executeSync sends a query to hive for execution with a context. The server replies when the query is
-// finished, except if the context can end. Then it replies as soon as the query starts and the caller has
+// finished, except if it's asynchronous. Then it replies as soon as the query starts and the caller has
 // to wait for it. The context doesn't interrupt the request: the reply has the handle that is needed to
 // cancel the query, without it the query would run until the end.
 func (c *cursor) executeSync(ctx context.Context, query string) {
@@ -618,7 +633,7 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.conn.clientMu.Lock()
 	executeReq.SessionHandle = c.conn.sessionHandle
 	executeReq.Statement = query
-	executeReq.RunAsync = canEnd(ctx)
+	executeReq.RunAsync = c.conn.isAsync(ctx)
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
 	requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
@@ -686,6 +701,7 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 			c.operationHandle.HasResultSet = true
 			c.state = _ASYNC_ENDED
 		}
+		c.modifiedRows = response.NumModifiedRows
 		if response.OperationState == nil {
 			return nil
 		}
@@ -694,21 +710,21 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		case hiveserver.TOperationState_INITIALIZED_STATE, hiveserver.TOperationState_PENDING_STATE, hiveserver.TOperationState_RUNNING_STATE:
 		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
 			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
-			return hiveError{
-				error: errors.Errorf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
-					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
+			return HiveError{
 				Message:   response.GetErrorMessage(),
 				ErrorCode: int(response.GetErrorCode()),
+				SQLState:  response.GetSqlState(),
+				text: fmt.Sprintf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
+					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
 			}
 		default:
 			return nil
 		}
 
-		select {
-		case <-ctx.Done():
+		c.conn.pause(ctx)
+		if ctx.Err() != nil {
 			c.cancel()
 			return ctx.Err()
-		case <-time.After(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond):
 		}
 	}
 }
@@ -1200,11 +1216,15 @@ func (c *cursor) description(ctx context.Context) [][]string {
 		return nil
 	}
 	m := make([][]string, len(metaResponse.Schema.Columns))
+	c.typeQualifiers = make([]map[string]*hiveserver.TTypeQualifierValue, len(m))
 	for i, column := range metaResponse.Schema.Columns {
 		m[i] = []string{column.ColumnName, ""}
 		for _, typeDesc := range column.TypeDesc.Types {
 			if typeDesc.PrimitiveEntry != nil {
 				m[i][1] = typeDesc.PrimitiveEntry.Type.String()
+				if qualifiers := typeDesc.PrimitiveEntry.TypeQualifiers; qualifiers != nil {
+					c.typeQualifiers[i] = qualifiers.Qualifiers
+				}
 			}
 		}
 	}
@@ -1264,7 +1284,7 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 
 			if safeStatus(responseFetch.GetStatus()).GetStatusCode() == hiveserver.TStatusCode_STILL_EXECUTING_STATUS {
 				// Impala sends it, without results, if the query needs more time
-				time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
+				c.conn.pause(ctx)
 				continue
 			}
 			if !success(safeStatus(responseFetch.GetStatus())) {
@@ -1282,7 +1302,7 @@ func (c *cursor) pollUntilData(ctx context.Context, n int) (err error) {
 				return
 			}
 			// There are no rows yet but the server says there will be
-			time.Sleep(time.Duration(c.conn.configuration.PollIntervalInMillis) * time.Millisecond)
+			c.conn.pause(ctx)
 		}
 	}()
 
@@ -1513,6 +1533,14 @@ func (c *connection) requestContext(ctx context.Context) (requestCtx context.Con
 		return ctx, func() bool { return true }
 	}
 	return withGracePeriod(ctx, c.gracePeriod)
+}
+
+// pause waits before asking the server again, or until the context ends.
+func (c *connection) pause(ctx context.Context) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(time.Duration(c.configuration.PollIntervalInMillis) * time.Millisecond):
+	}
 }
 
 // ping checks that the server replies and that it hasn't lost the session. The JDBC driver uses the same request.

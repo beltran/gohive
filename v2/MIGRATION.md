@@ -101,8 +101,6 @@ The following features from version 1.x are not supported at the moment in versi
 
 - Connection via Zookeeper
 - Log Fetching
-- Custom dial function
-- Setting the connection timeout, socket timeout, http timeout
 
 ## Migration Steps
 
@@ -110,6 +108,8 @@ The following features from version 1.x are not supported at the moment in versi
    - Replace `gohive.Connect()` with `sql.Open()`
    - Update connection string format
    - `FetchSize` and `MaxSize` are `fetchSize` and `maxSize` in the connection string
+   - `ConnectTimeout`, `SocketTimeout` and `HttpTimeout` are `connectTimeout`, `socketTimeout` and `httpTimeout` in the connection string
+   - `DialContext` is in `gohive.Config`, see the [README](README.md#proxies-and-tunnels)
    - Remove manual cursor management
 
 2. **Update Query Code**

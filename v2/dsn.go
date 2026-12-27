@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // defaultAuth is the default of hive.server2.authentication in Hive
@@ -28,6 +29,14 @@ type DSN struct {
 	HTTPPath          string
 	FetchSize         int64  // 0 if it isn't set
 	MaxSize           uint32 // 0 if it isn't set
+	SSL               bool
+	SSLCAFile         string
+	ParseTime         bool
+	Loc               *time.Location // nil if it isn't set
+	ConnectTimeout    time.Duration  // This and the next ones are 0 if they aren't set
+	SocketTimeout     time.Duration
+	HTTPTimeout       time.Duration
+	PollInterval      time.Duration
 }
 
 // parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
@@ -105,6 +114,15 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if httpPath := query.Get("httpPath"); httpPath != "" {
 		parsedDSN.HTTPPath = httpPath
 	}
+	if ssl := query.Get("ssl"); ssl != "" {
+		parsedDSN.SSL, err = strconv.ParseBool(ssl)
+		if err != nil {
+			return nil, fmt.Errorf("invalid ssl %q: it has to be true or false", ssl)
+		}
+	}
+	if sslCA := query.Get("sslca"); sslCA != "" {
+		parsedDSN.SSLCAFile = sslCA
+	}
 	if sslCert := query.Get("sslcert"); sslCert != "" {
 		parsedDSN.SSLCertFile = sslCert
 	}
@@ -127,13 +145,39 @@ func ParseDSN(dsn string) (*DSN, error) {
 		}
 		parsedDSN.MaxSize = uint32(size)
 	}
+	if parseTime := query.Get("parseTime"); parseTime != "" {
+		parsedDSN.ParseTime, err = strconv.ParseBool(parseTime)
+		if err != nil {
+			return nil, fmt.Errorf("invalid parseTime %q: it has to be true or false", parseTime)
+		}
+	}
+	if loc := query.Get("loc"); loc != "" {
+		parsedDSN.Loc, err = time.LoadLocation(loc)
+		if err != nil {
+			return nil, fmt.Errorf("invalid loc %q: %w", loc, err)
+		}
+	}
+	durations := map[string]*time.Duration{
+		"connectTimeout": &parsedDSN.ConnectTimeout,
+		"socketTimeout":  &parsedDSN.SocketTimeout,
+		"httpTimeout":    &parsedDSN.HTTPTimeout,
+		"pollInterval":   &parsedDSN.PollInterval,
+	}
+	for name, duration := range durations {
+		if value := query.Get(name); value != "" {
+			*duration, err = time.ParseDuration(value)
+			if err != nil || *duration <= 0 {
+				return nil, fmt.Errorf("invalid %s %q: it has to be a time with its unit, like 30s", name, value)
+			}
+		}
+	}
 
 	// Collect all other query parameters as Hive configuration properties
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
-			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
-			key == "fetchSize" || key == "maxSize" {
+			key == "httpPath" || key == "ssl" || key == "sslca" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
+			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" || durations[key] != nil {
 			continue
 		}
 		if len(values) > 0 {

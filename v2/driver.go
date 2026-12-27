@@ -4,10 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"reflect"
 	"strings"
+	"time"
+
+	"github.com/beltran/gohive/v2/hiveserver"
 )
 
 // Driver is the interface that must be implemented by a database driver.
@@ -31,31 +36,31 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		return nil, err
 	}
 
-	// Create configuration
-	config := newConnectConfiguration()
-	config.Username = dsn.Username
-	config.Password = dsn.Password
-	config.Database = dsn.Database
-	config.TransportMode = dsn.TransportMode
-	config.Service = dsn.Service
-	config.HiveConfiguration = dsn.HiveConfiguration
-	config.setSizes(dsn.FetchSize, dsn.MaxSize)
-	if dsn.HTTPPath != "" {
-		config.HTTPPath = dsn.HTTPPath
+	config, err := Config{
+		Username:          dsn.Username,
+		Password:          dsn.Password,
+		Database:          dsn.Database,
+		TransportMode:     dsn.TransportMode,
+		HTTPPath:          dsn.HTTPPath,
+		Service:           dsn.Service,
+		SSL:               dsn.SSL,
+		SSLCAFile:         dsn.SSLCAFile,
+		SSLCertFile:       dsn.SSLCertFile,
+		SSLKeyFile:        dsn.SSLKeyFile,
+		SSLInsecureSkip:   dsn.SSLInsecureSkip,
+		HiveConfiguration: dsn.HiveConfiguration,
+		FetchSize:         dsn.FetchSize,
+		MaxSize:           dsn.MaxSize,
+		ParseTime:         dsn.ParseTime,
+		Loc:               dsn.Loc,
+		ConnectTimeout:    dsn.ConnectTimeout,
+		SocketTimeout:     dsn.SocketTimeout,
+		HTTPTimeout:       dsn.HTTPTimeout,
+		PollInterval:      dsn.PollInterval,
+	}.connectConfiguration()
+	if err != nil {
+		return nil, err
 	}
-
-	// Configure SSL if paths are provided
-	if dsn.SSLCertFile != "" || dsn.SSLKeyFile != "" {
-		config.TLSConfig, err = Config{
-			SSLCertFile:     dsn.SSLCertFile,
-			SSLKeyFile:      dsn.SSLKeyFile,
-			SSLInsecureSkip: dsn.SSLInsecureSkip,
-		}.tlsConfig()
-		if err != nil {
-			return nil, err
-		}
-	}
-
 	return &connector{host: dsn.Host, port: dsn.Port, auth: dsn.Auth, config: config}, nil
 }
 
@@ -94,6 +99,12 @@ var (
 	_ driver.Validator       = (*sqlConnection)(nil)
 	_ driver.SessionResetter = (*sqlConnection)(nil)
 	_ driver.Pinger          = (*sqlConnection)(nil)
+
+	_ driver.StmtExecContext  = (*sqlStatement)(nil)
+	_ driver.StmtQueryContext = (*sqlStatement)(nil)
+
+	_ driver.RowsColumnTypePrecisionScale = (*rows)(nil)
+	_ driver.RowsColumnTypeLength         = (*rows)(nil)
 )
 
 func namedValues(args []driver.Value) []driver.NamedValue {
@@ -137,17 +148,58 @@ func (c *sqlConnection) Begin() (driver.Tx, error) {
 
 // BeginTx starts and returns a new transaction.
 func (c *sqlConnection) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
-	return nil, driver.ErrSkip
+	return nil, unsupportedError("transactions are not supported by Hive")
 }
 
 // Prepare returns a prepared statement, bound to this connection.
 func (c *sqlConnection) Prepare(query string) (driver.Stmt, error) {
-	return nil, fmt.Errorf("prepared statements are not supported by Hive")
+	return &sqlStatement{conn: c, query: query}, nil
 }
 
 // PrepareContext returns a prepared statement, bound to this connection.
 func (c *sqlConnection) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
-	return nil, fmt.Errorf("prepared statements are not supported by Hive")
+	return c.Prepare(query)
+}
+
+// sqlStatement implements driver.Stmt. Hive doesn't prepare statements, so it only keeps the text.
+type sqlStatement struct {
+	conn  *sqlConnection
+	query string
+}
+
+// Close doesn't have anything to close.
+func (s *sqlStatement) Close() error {
+	return nil
+}
+
+// NumInput returns the number of parameters. With -1 database/sql doesn't check it, and executing it with parameters
+// returns the error.
+func (s *sqlStatement) NumInput() int {
+	parts, err := splitParameters(s.query)
+	if err != nil {
+		return -1
+	}
+	return len(parts) - 1
+}
+
+// Exec executes a statement that doesn't return rows.
+func (s *sqlStatement) Exec(args []driver.Value) (driver.Result, error) {
+	return s.conn.Exec(s.query, args)
+}
+
+// ExecContext executes a statement that doesn't return rows.
+func (s *sqlStatement) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
+	return s.conn.ExecContext(ctx, s.query, args)
+}
+
+// Query executes a statement that may return rows.
+func (s *sqlStatement) Query(args []driver.Value) (driver.Rows, error) {
+	return s.conn.Query(s.query, args)
+}
+
+// QueryContext executes a statement that may return rows.
+func (s *sqlStatement) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	return s.conn.QueryContext(ctx, s.query, args)
 }
 
 // Exec executes a query that doesn't return rows.
@@ -158,8 +210,9 @@ func (c *sqlConnection) Exec(query string, args []driver.Value) (driver.Result, 
 
 // ExecContext executes a query that doesn't return rows.
 func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	if len(args) > 0 {
-		return nil, fmt.Errorf("query parameters are not supported by Hive")
+	query, err := interpolate(query, args, c.conn.configuration.Loc)
+	if err != nil {
+		return nil, err
 	}
 
 	cursor := c.conn.cursor()
@@ -169,13 +222,18 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	}
 	// The operation uses resources in the server until it's closed
 	defer cursor.close(ctx)
-	if !canEnd(ctx) {
+	if !c.conn.isAsync(ctx) {
 		// Otherwise exec has already waited
 		if err := cursor.waitForCompletion(ctx); err != nil {
 			return nil, err
 		}
 	}
-	return &result{modifiedRowCount: cursor.operationHandle.ModifiedRowCount}, nil
+	modifiedRows := cursor.modifiedRows
+	if modifiedRows == nil && cursor.operationHandle.ModifiedRowCount != nil {
+		count := int64(*cursor.operationHandle.ModifiedRowCount)
+		modifiedRows = &count
+	}
+	return &result{modifiedRows: modifiedRows}, nil
 }
 
 // Query executes a query that may return rows.
@@ -186,8 +244,9 @@ func (c *sqlConnection) Query(query string, args []driver.Value) (driver.Rows, e
 
 // QueryContext executes a query that may return rows.
 func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	if len(args) > 0 {
-		return nil, fmt.Errorf("query parameters are not supported by Hive")
+	query, err := interpolate(query, args, c.conn.configuration.Loc)
+	if err != nil {
+		return nil, err
 	}
 
 	cursor := c.conn.cursor()
@@ -205,23 +264,34 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 	return &rows{cursor: cursor, ctx: ctx, descriptionValid: false}, nil
 }
 
+// unsupportedError is for what can't be done with Hive. It's also a driver.ErrSkip, which is what was returned before.
+type unsupportedError string
+
+func (e unsupportedError) Error() string {
+	return string(e)
+}
+
+func (e unsupportedError) Is(target error) bool {
+	return target == driver.ErrSkip || target == errors.ErrUnsupported
+}
+
 // result implements driver.Result
 type result struct {
-	modifiedRowCount *float64
+	modifiedRows *int64
 }
 
-// LastInsertId returns the database's auto-generated ID
-// after, for example, an INSERT into a table with primary key.
+// LastInsertId always fails, Hive doesn't generate IDs.
 func (r *result) LastInsertId() (int64, error) {
-	return 0, driver.ErrSkip
+	return 0, unsupportedError("the ID of the last insert is not supported by Hive")
 }
 
-// RowsAffected returns the number of rows affected by the query.
+// RowsAffected returns the number of rows affected by the query. It fails if the server doesn't say how many, only
+// Hive 4 does.
 func (r *result) RowsAffected() (int64, error) {
-	if r.modifiedRowCount != nil {
-		return int64(*r.modifiedRowCount), nil
+	if r.modifiedRows == nil || *r.modifiedRows < 0 {
+		return 0, unsupportedError("the server didn't say how many rows were affected, only Hive 4 does")
 	}
-	return 0, driver.ErrSkip
+	return *r.modifiedRows, nil
 }
 
 // rows implements driver.Rows
@@ -229,6 +299,7 @@ type rows struct {
 	cursor           *cursor
 	ctx              context.Context
 	description      [][]string
+	typeQualifiers   []map[string]*hiveserver.TTypeQualifierValue
 	descriptionErr   error
 	descriptionValid bool
 }
@@ -245,6 +316,7 @@ func (r *rows) loadDescription() {
 	}
 	r.cursor.Err = nil
 	r.description = r.cursor.description(r.ctx)
+	r.typeQualifiers = r.cursor.typeQualifiers
 	r.descriptionErr = r.cursor.Err
 }
 
@@ -287,7 +359,54 @@ func (r *rows) Next(dest []driver.Value) error {
 
 	// Fetch the row directly into the destination slice
 	r.cursor.fetchOneDriver(r.ctx, dest)
+	if r.cursor.Err == nil && r.cursor.conn.configuration.ParseTime {
+		return r.parseTimes(dest)
+	}
 	return r.cursor.Err
+}
+
+// parseTimes changes the text of the dates and timestamps of a row to time.Time.
+func (r *rows) parseTimes(row []driver.Value) error {
+	r.loadDescription()
+	if r.descriptionErr != nil {
+		return r.descriptionErr
+	}
+	for i, column := range r.description {
+		if text, ok := row[i].(string); ok && isTime(column[1]) {
+			value, err := parseTime(text, r.cursor.conn.configuration.Loc)
+			if err != nil {
+				return fmt.Errorf("can't read the column %q as a time.Time: %w", column[0], err)
+			}
+			row[i] = value
+		}
+	}
+	return nil
+}
+
+func isTime(columnType string) bool {
+	return columnType == "DATE_TYPE" || columnType == "TIMESTAMP_TYPE" || columnType == "TIMESTAMPLOCALTZ_TYPE"
+}
+
+// parseTime reads a date or a timestamp, with fractions of a second or not. The ones that don't have a zone are in loc.
+func parseTime(text string, loc *time.Location) (time.Time, error) {
+	if len(text) <= len(time.DateOnly) {
+		return time.ParseInLocation(time.DateOnly, text, loc)
+	}
+	day, hour, _ := strings.Cut(text, " ")
+	hour, zone, hasZone := strings.Cut(hour, " ")
+	if !hasZone {
+		return time.ParseInLocation(time.DateTime, text, loc)
+	}
+	// The TIMESTAMP WITH LOCAL TIME ZONE of Hive ends in a zone, like UTC, Europe/Madrid or +01:00
+	if value, err := time.Parse(time.DateTime+" Z07:00", text); err == nil {
+		return value.In(loc), nil
+	}
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	value, err := time.ParseInLocation(time.DateTime, day+" "+hour, location)
+	return value.In(loc), err
 }
 
 // ColumnTypeScanType returns the scan type for the given column index
@@ -298,6 +417,9 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 	r.loadDescription()
 	if index >= len(r.description) {
 		return nil
+	}
+	if r.cursor.conn.configuration.ParseTime && isTime(r.description[index][1]) {
+		return reflect.TypeOf(time.Time{})
 	}
 	colType := strings.TrimSuffix(strings.ToUpper(r.description[index][1]), "_TYPE")
 	switch colType {
@@ -335,6 +457,41 @@ func (r *rows) ColumnTypeDatabaseTypeName(index int) string {
 		return ""
 	}
 	return strings.TrimSuffix(r.description[index][1], "_TYPE")
+}
+
+// ColumnTypePrecisionScale returns the precision and the scale of a DECIMAL, ok is false for the other types.
+func (r *rows) ColumnTypePrecisionScale(index int) (precision, scale int64, ok bool) {
+	precision, ok = r.typeQualifier(index, hiveserver.PRECISION)
+	scale, _ = r.typeQualifier(index, hiveserver.SCALE)
+	return precision, scale, ok
+}
+
+// ColumnTypeLength returns the maximum length of a VARCHAR or a CHAR, and math.MaxInt64 for a STRING or a BINARY because
+// they don't have one. ok is false for the other types.
+func (r *rows) ColumnTypeLength(index int) (length int64, ok bool) {
+	switch r.ColumnTypeDatabaseTypeName(index) {
+	case "VARCHAR", "CHAR":
+		if length, ok = r.typeQualifier(index, hiveserver.CHARACTER_MAXIMUM_LENGTH); ok {
+			return length, true
+		}
+		return math.MaxInt64, true
+	case "STRING", "BINARY":
+		return math.MaxInt64, true
+	}
+	return 0, false
+}
+
+// typeQualifier returns a number of the type of a column, like the 10 of a VARCHAR(10). ok is false if it doesn't have it.
+func (r *rows) typeQualifier(index int, name string) (value int64, ok bool) {
+	r.loadDescription()
+	if index >= len(r.typeQualifiers) {
+		return 0, false
+	}
+	qualifier := r.typeQualifiers[index][name]
+	if qualifier == nil || qualifier.I32Value == nil {
+		return 0, false
+	}
+	return int64(*qualifier.I32Value), true
 }
 
 func init() {

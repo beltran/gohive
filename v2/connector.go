@@ -1,13 +1,16 @@
 package gohive
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"database/sql"
 	"database/sql/driver"
 	"fmt"
+	"net"
 	"os"
+	"time"
 )
 
 // Config holds everything needed to connect to Hive/Impala via gohive v2.
@@ -29,6 +32,27 @@ type Config struct {
 	HiveConfiguration map[string]string
 	FetchSize         int64  // How many rows to get in each request, 1000 by default
 	MaxSize           uint32 // Maximum size in bytes of a message in binary mode, 16384000 by default. NOSASL doesn't have one
+
+	// SSL turns on TLS. The other options that start with SSL also do it, so it's only needed if none of them is set.
+	SSL bool
+
+	// ParseTime makes the DATE and TIMESTAMP columns time.Time, instead of string.
+	ParseTime bool
+	// Loc is the time zone of the dates and timestamps of the server, UTC by default. It's used to read the columns with
+	// ParseTime, and to write the time.Time parameters.
+	Loc *time.Location
+
+	// ConnectTimeout is how long opening a connection can take, including TLS. By default only the context limits it.
+	ConnectTimeout time.Duration
+	// SocketTimeout is how long the server can take to reply to a request in binary mode. There's no limit by default. A
+	// statement can take longer, because the driver asks if it has finished with other requests.
+	SocketTimeout time.Duration
+	// HTTPTimeout is the same as SocketTimeout, in http mode.
+	HTTPTimeout time.Duration
+	// PollInterval is how often the driver asks if a statement has finished, 200 ms by default.
+	PollInterval time.Duration
+	// DialContext opens the connections, for example through a proxy. By default it's the one of net.Dialer.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 }
 
 var _ driver.Connector = (*HiveConnector)(nil)
@@ -50,28 +74,10 @@ func OpenDB(cfg Config) *sql.DB {
 
 // Connect establishes a new connection using gohive v2.
 func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	connCfg := newConnectConfiguration()
-	connCfg.Username = c.cfg.Username
-	connCfg.Password = c.cfg.Password
-	connCfg.Database = c.cfg.Database
-	if c.cfg.TransportMode != "" {
-		connCfg.TransportMode = c.cfg.TransportMode
-	}
-	if c.cfg.HTTPPath != "" {
-		connCfg.HTTPPath = c.cfg.HTTPPath
-	}
-	connCfg.Service = c.cfg.Service
-	if connCfg.Service == "" {
-		connCfg.Service = "hive"
-	}
-	connCfg.HiveConfiguration = c.cfg.HiveConfiguration
-	connCfg.setSizes(c.cfg.FetchSize, c.cfg.MaxSize)
-
-	tlsConfig, err := c.cfg.tlsConfig()
+	connCfg, err := c.cfg.connectConfiguration()
 	if err != nil {
 		return nil, err
 	}
-	connCfg.TLSConfig = tlsConfig
 
 	auth := c.cfg.Auth
 	if auth == "" {
@@ -85,6 +91,35 @@ func (c *HiveConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	return &sqlConnection{conn: conn}, nil
 }
 
+// connectConfiguration returns the configuration with the default of the options that aren't set.
+func (cfg Config) connectConfiguration() (*connectConfiguration, error) {
+	connCfg := newConnectConfiguration()
+	connCfg.Username = cfg.Username
+	connCfg.Password = cfg.Password
+	connCfg.Database = cfg.Database
+	connCfg.HiveConfiguration = cfg.HiveConfiguration
+	connCfg.Service = cmp.Or(cfg.Service, "hive")
+	connCfg.TransportMode = cmp.Or(cfg.TransportMode, connCfg.TransportMode)
+	connCfg.HTTPPath = cmp.Or(cfg.HTTPPath, connCfg.HTTPPath)
+	if cfg.FetchSize > 0 {
+		connCfg.FetchSize = cfg.FetchSize
+	}
+	connCfg.MaxSize = cmp.Or(cfg.MaxSize, connCfg.MaxSize)
+	connCfg.ParseTime = cfg.ParseTime
+	connCfg.Loc = cmp.Or(cfg.Loc, connCfg.Loc)
+	connCfg.ConnectTimeout = cfg.ConnectTimeout
+	connCfg.SocketTimeout = cfg.SocketTimeout
+	connCfg.HttpTimeout = cfg.HTTPTimeout
+	if cfg.PollInterval > 0 {
+		connCfg.PollIntervalInMillis = max(1, int(cfg.PollInterval.Milliseconds()))
+	}
+	connCfg.DialContext = cfg.DialContext
+
+	var err error
+	connCfg.TLSConfig, err = cfg.tlsConfig()
+	return connCfg, err
+}
+
 // tlsConfig returns the TLS configuration to use, nil if TLS isn't configured.
 func (cfg Config) tlsConfig() (*tls.Config, error) {
 	if cfg.TLSConfig != nil {
@@ -93,7 +128,7 @@ func (cfg Config) tlsConfig() (*tls.Config, error) {
 	if (cfg.SSLCertFile == "") != (cfg.SSLKeyFile == "") {
 		return nil, fmt.Errorf("failed to configure SSL: both the certificate and the key are needed")
 	}
-	if cfg.SSLCertFile == "" && cfg.SSLCAFile == "" && !cfg.SSLInsecureSkip {
+	if cfg.SSLCertFile == "" && cfg.SSLCAFile == "" && !cfg.SSLInsecureSkip && !cfg.SSL {
 		return nil, nil
 	}
 

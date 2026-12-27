@@ -8,6 +8,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
+	"math/rand/v2"
 	"net"
 	"os"
 	"reflect"
@@ -145,6 +147,37 @@ func TestRealServerTypes(t *testing.T) {
 	}
 }
 
+func TestRealServerColumnSizes(t *testing.T) {
+	rows, err := openRealServer(t, nil).Query("SELECT CAST('1' AS DECIMAL(10,2)), CAST('a' AS VARCHAR(20)), CAST('a' AS CHAR(3)), CAST('a' AS STRING), 1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	columns, err := rows.ColumnTypes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hasPrecision, varchar, char := true, int64(20), int64(3)
+	switch os.Getenv("SERVER") {
+	case "spark", "kyuubi":
+		varchar, char = math.MaxInt64, math.MaxInt64 // They are STRING
+	case "flink":
+		hasPrecision, varchar = false, 1 // The length of 'a'
+	}
+	precision, scale, ok := columns[0].DecimalSize()
+	if ok != hasPrecision || (ok && (precision != 10 || scale != 2)) {
+		t.Errorf("DECIMAL(10,2): got precision %d and scale %d, %v", precision, scale, ok)
+	}
+	for i, expected := range map[int]int64{1: varchar, 2: char, 3: math.MaxInt64} {
+		if length, ok := columns[i].Length(); !ok || length != expected {
+			t.Errorf("column %d: got length %d, want %d, %v", i, length, expected, ok)
+		}
+	}
+	if length, ok := columns[4].Length(); ok {
+		t.Errorf("INT: got length %d", length)
+	}
+}
+
 // The rows need several requests.
 func TestRealServerRows(t *testing.T) {
 	const total = 2500
@@ -176,6 +209,141 @@ func TestRealServerRows(t *testing.T) {
 	}
 	if rows.Err() != nil || read != total {
 		t.Errorf("got %d rows, want %d, error: %v", read, total, rows.Err())
+	}
+}
+
+func TestRealServerRowsAffected(t *testing.T) {
+	db := openRealServer(t, nil)
+	var version string
+	if os.Getenv("SERVER") == "hive" {
+		if err := db.QueryRow("SELECT version()").Scan(&version); err != nil {
+			t.Fatal(err)
+		}
+	}
+	result, err := db.Exec("INSERT INTO " + newTable(t, db) + " VALUES (1, 'a'), (2, 'b'), (3, NULL)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	affected, err := result.RowsAffected()
+	if !strings.HasPrefix(version, "4.") {
+		expectUnsupported(t, err, "how many rows were affected")
+	} else if err != nil || affected != 3 {
+		t.Errorf("got %d rows, want 3, error: %v", affected, err)
+	}
+}
+
+// All the values have to come back as they were sent.
+func TestRealServerParameters(t *testing.T) {
+	db := openRealServer(t, nil)
+	numbers := []any{int64(0), int64(5), int64(-1), int64(math.MaxInt64), int64(math.MinInt64),
+		0.1, -1.5, 0.30000000000000004, -0.43149576573887316, math.MaxFloat64, math.SmallestNonzeroFloat64}
+	if os.Getenv("SERVER") != "flink" { // It converts the constants to a type without infinities
+		numbers = append(numbers, math.Inf(1), math.Inf(-1))
+	}
+	pieces := []string{"'", `"`, "`", `\`, "$", "{env:PATH}", "*/", "/*", "--", ";", "?", "%", "_", "\n", "\r", "\t", "u0027", "047", "n", "0", " ", "a", "ñ", "你", "😀"}
+	random := rand.New(rand.NewPCG(1, 2)) // It generates the same ones each time
+	randomStrings := make([]any, 200)
+	for i := range randomStrings {
+		text := ""
+		for range random.IntN(10) {
+			text += pieces[random.IntN(len(pieces))]
+		}
+		randomStrings[i] = text
+	}
+	for name, values := range map[string][]any{
+		"strings": {"", "it's", `\`, `\'`, `"`, "`", "'; DROP TABLE t; --", "año 你好 😀", "tab\tline\nreturn\r.",
+			"${env:PATH} ${hiveconf:hive.version} ${system:user.name}", "$$ $a$", "*/ /* -- ?", `\u0027 \047 \n \% \_ \\`},
+		"random":   randomStrings,
+		"numbers":  numbers,
+		"booleans": {true, false},
+		"bytes":    {[]byte("\x00\xff'"), []byte("abc")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, pointers := make([]any, len(values)), make([]any, len(values))
+			for i := range got {
+				pointers[i] = &got[i]
+			}
+			if err := db.QueryRow("SELECT "+strings.Repeat("?, ", len(values)-1)+"?", values...).Scan(pointers...); err != nil {
+				t.Fatal(err)
+			}
+			for i, value := range values {
+				if text, ok := got[i].(string); ok && name == "bytes" {
+					got[i] = []byte(text) // In Impala it's a STRING
+				}
+				if !reflect.DeepEqual(got[i], value) {
+					t.Errorf("got %#v, want %#v", got[i], value)
+				}
+			}
+		})
+	}
+
+	var difference int
+	var null, day sql.NullString
+	var nan float64
+	date := time.Date(2026, 12, 27, 11, 20, 30, 123456000, time.FixedZone("", 3600))
+	err := db.QueryRow("SELECT 5-?, CAST(? AS STRING), ?, CAST(? AS STRING)", -1, nil, math.NaN(), date).Scan(&difference, &null, &nan, &day)
+	day.String = strings.TrimSuffix(day.String, "000") // Impala always writes the nanoseconds
+	if err != nil || difference != 6 || null.Valid || !math.IsNaN(nan) || day.String != "2026-12-27 10:20:30.123456" {
+		t.Errorf("got %d, %v, %v and %v, error: %v", difference, null, nan, day, err)
+	}
+}
+
+func TestRealServerTimes(t *testing.T) {
+	madrid, err := time.LoadLocation("Europe/Madrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openRealServer(t, func(config *Config) {
+		config.ParseTime, config.Loc = true, madrid
+		if os.Getenv("SERVER") == "hive" {
+			config.HiveConfiguration = map[string]string{"hive.local.time.zone": "America/New_York"}
+		}
+	})
+	midnight := time.Date(2026, 12, 27, 0, 0, 0, 0, madrid)
+	sent := time.Date(2026, 6, 27, 10, 20, 30, 123456000, time.UTC)
+	var day, timestamp, received time.Time
+	var null sql.NullTime
+	var equal bool
+	err = db.QueryRow("SELECT CAST('2026-12-27' AS DATE), CAST('2026-12-27 10:20:30.5' AS TIMESTAMP), ?, CAST(NULL AS TIMESTAMP), "+
+		"CAST('2026-12-27' AS DATE) = ?", sent, midnight).Scan(&day, &timestamp, &received, &null, &equal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !day.Equal(midnight) || !timestamp.Equal(midnight.Add(10*time.Hour+20*time.Minute+30500*time.Millisecond)) || null.Valid {
+		t.Errorf("got %v, %v and %v", day, timestamp, null)
+	}
+	if !received.Equal(sent) || !equal {
+		t.Errorf("got %v, want %v. The date is equal to midnight: %v", received, sent, equal)
+	}
+	if os.Getenv("SERVER") == "hive" {
+		err := db.QueryRow("SELECT CAST('2026-12-27 10:20:30 UTC' AS TIMESTAMP WITH LOCAL TIME ZONE)").Scan(&received)
+		if want := time.Date(2026, 12, 27, 10, 20, 30, 0, time.UTC); err != nil || !received.Equal(want) {
+			t.Errorf("got %v, want %v, error: %v", received, want, err)
+		}
+	}
+}
+
+func TestRealServerPreparedStatement(t *testing.T) {
+	db := openRealServer(t, nil)
+	table := newTable(t, db)
+	insert, err := db.Prepare("INSERT INTO " + table + " VALUES (?, ?), (?, '?')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer insert.Close()
+	if _, err := insert.Exec(-1, "it's", 2); err != nil {
+		t.Fatal(err)
+	}
+	query, err := db.Prepare("SELECT id FROM " + table + " WHERE name = ? -- it's ?")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer query.Close()
+	for name, expected := range map[string]int{"it's": -1, "?": 2} {
+		var id int
+		if err := query.QueryRow(name).Scan(&id); err != nil || id != expected {
+			t.Errorf("%s: got %d, want %d, error: %v", name, id, expected, err)
+		}
 	}
 }
 
@@ -216,7 +384,11 @@ func TestRealServerQueryWithoutRows(t *testing.T) {
 }
 
 func TestRealServerSlowQuery(t *testing.T) {
-	db := openRealServer(t, impalaOptions)
+	db := openRealServer(t, func(config *Config) {
+		impalaOptions(config)
+		// With a timeout the statement is asynchronous, the other tests without a context are synchronous
+		config.SocketTimeout, config.HTTPTimeout = 30*time.Second, 30*time.Second
+	})
 	var count int
 	start := time.Now()
 	if err := db.QueryRow(slowQuery(time.Second)).Scan(&count); err != nil {
@@ -263,6 +435,15 @@ func TestRealServerErrors(t *testing.T) {
 	db := openRealServer(t, nil)
 	_, err := db.Query("SELECT * FROM missing_table")
 	expectError(t, err, "missing_table")
+	server := os.Getenv("SERVER")
+	state := map[string]string{"hive": "42S02", "spark": "42P01", "impala": "HY000"}[server] // The others don't send it
+	var hiveErr HiveError
+	if !errors.As(err, &hiveErr) || hiveErr.SQLState != state || (server == "hive" && hiveErr.ErrorCode != 10001) {
+		t.Errorf("it should be a HiveError with the SQLSTATE %q: %#v", state, err)
+	}
+	if server != "flink" && !strings.Contains(hiveErr.Message, "missing_table") { // Flink only says it in the details
+		t.Errorf("the message doesn't have the table: %s", hiveErr.Message)
+	}
 	_, err = db.Exec("INSERT INTO missing_table VALUES (1)")
 	expectError(t, err, "missing_table")
 	if err := db.Ping(); err != nil {
