@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"strconv"
@@ -42,6 +43,21 @@ func openDB(t *testing.T, dsn string) *sql.DB {
 
 func noResultSet(statement string, resp *hiveserver.TExecuteStatementResp) {
 	resp.OperationHandle.HasResultSet = false
+}
+
+func expectError(t *testing.T, err error, expected string) {
+	t.Helper()
+	if err == nil || !strings.Contains(err.Error(), expected) {
+		t.Errorf("the error should include %q: %v", expected, err)
+	}
+}
+
+func expectClosedSockets(t *testing.T, listener *trackingListener) {
+	t.Helper()
+	eventually(t, "all the sockets to be closed", func() bool {
+		_, open := listener.counts()
+		return open == 0
+	})
 }
 
 // --- Resources that weren't released ---
@@ -160,6 +176,35 @@ func TestExecReportsBackgroundFailure(t *testing.T) {
 	})
 }
 
+func TestErrorsWhileClosing(t *testing.T) {
+	fails := func() *hiveserver.TStatus { return errorStatus("can't delete the directory") }
+	t.Run("operation", func(t *testing.T) {
+		hive := &fakeHive{onExecute: noResultSet, onClose: fails}
+		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+		if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+			t.Errorf("the statement had finished, it isn't an error: %v", err)
+		}
+	})
+	t.Run("session", func(t *testing.T) {
+		hive := &fakeHive{onCloseSession: fails}
+		listener := hive.serveBinary(t, "127.0.0.1:0")
+		conn, err := (&Driver{}).Open(binaryDSN(listener))
+		if err != nil {
+			t.Fatal(err)
+		}
+		expectError(t, conn.Close(), "can't delete the directory")
+		expectClosedSockets(t, listener)
+		if err := conn.Close(); err != nil {
+			t.Errorf("it was already closed: %v", err)
+		}
+		hive.read(func() {
+			if hive.closedSessions != 1 {
+				t.Errorf("expected the session to be closed once, got %d", hive.closedSessions)
+			}
+		})
+	})
+}
+
 // --- Panics ---
 
 // --- Queries whose context ends ---
@@ -221,6 +266,26 @@ func TestQueryStopsWhenContextEnds(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The statement could have finished just before
+func TestStatementCannotBeCancelled(t *testing.T) {
+	hive := &fakeHive{onCancel: func() *hiveserver.TStatus { return errorStatus("unknown operation") }}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	hive.read(func() { hive.queryTime = 3 * time.Second })
+	ctx, cancel := endingContext(context.DeadlineExceeded, 100*time.Millisecond)
+	defer cancel()
+	if _, err := db.ExecContext(ctx, "INSERT INTO t VALUES (1)"); !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+	}
+	hive.read(func() {
+		if hive.cancelCalls != 1 || hive.openOperations != 0 {
+			t.Errorf("the statement should be closed anyway, cancelled=%d open=%d", hive.cancelCalls, hive.openOperations)
+		}
+	})
 }
 
 // The driver needs the reply to the statement to be able to cancel it. If it doesn't wait for it, Hive runs a
@@ -475,6 +540,11 @@ func TestInvalidConfigurationReturnsError(t *testing.T) {
 			}
 		})
 	}
+	t.Run("host in http mode", func(t *testing.T) {
+		db := OpenDB(Config{Host: "my host", Port: 10000, TransportMode: "http"})
+		defer db.Close()
+		expectError(t, db.Ping(), "invalid character")
+	})
 	t.Run("metastore auth", func(t *testing.T) {
 		p, _ := strconv.Atoi(port)
 		if _, err := ConnectToMetastore("127.0.0.1", p, "WRONG", NewMetastoreConnectConfiguration()); err == nil {
@@ -552,6 +622,39 @@ func TestMetadataWithoutSchema(t *testing.T) {
 	}
 }
 
+// In Thrift these fields are optional
+func TestIncompleteReplies(t *testing.T) {
+	const statement = "INSERT INTO t VALUES (1)"
+	exec := func(t *testing.T, hive *fakeHive) error {
+		_, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Exec(statement)
+		return err
+	}
+	t.Run("no session", func(t *testing.T) {
+		expectError(t, exec(t, &fakeHive{onOpenSession: func(resp *hiveserver.TOpenSessionResp) { resp.SessionHandle = nil }}),
+			"didn't return a session")
+	})
+	t.Run("no operation", func(t *testing.T) {
+		expectError(t, exec(t, &fakeHive{onExecute: func(query string, resp *hiveserver.TExecuteStatementResp) {
+			if query == statement {
+				resp.OperationHandle = nil
+			}
+		}}), "didn't return an operation")
+	})
+	t.Run("no state", func(t *testing.T) {
+		err := exec(t, &fakeHive{onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+			return &hiveserver.TGetOperationStatusResp{Status: okStatus()}
+		}})
+		if err != nil {
+			t.Errorf("the server replied that everything is right: %v", err)
+		}
+	})
+	t.Run("the state isn't known", func(t *testing.T) {
+		expectError(t, exec(t, &fakeHive{onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+			return &hiveserver.TGetOperationStatusResp{Status: errorStatus("invalid operation handle")}
+		}}), "invalid operation handle")
+	})
+}
+
 // --- Errors and rows that were lost ---
 
 func TestErrorIncludesServerMessage(t *testing.T) {
@@ -576,6 +679,72 @@ func TestErrorIncludesServerMessage(t *testing.T) {
 			t.Errorf("%q is missing in the error: %v", expected, err)
 		}
 	}
+}
+
+// The rows start with each of the types, because the first column is also used to know how many rows there are.
+func TestTypesAndNulls(t *testing.T) {
+	nulls := []byte{2} // The second row
+	for name, tc := range map[string]struct {
+		column   *hiveserver.TColumn
+		expected any
+	}{
+		"binary":   {&hiveserver.TColumn{BinaryVal: &hiveserver.TBinaryColumn{Values: [][]byte{[]byte("ab"), {}}, Nulls: nulls}}, []byte("ab")},
+		"tinyint":  {&hiveserver.TColumn{ByteVal: &hiveserver.TByteColumn{Values: []int8{-8, 0}, Nulls: nulls}}, int64(-8)},
+		"smallint": {&hiveserver.TColumn{I16Val: &hiveserver.TI16Column{Values: []int16{-16, 0}, Nulls: nulls}}, int64(-16)},
+		"int":      {&hiveserver.TColumn{I32Val: &hiveserver.TI32Column{Values: []int32{-32, 0}, Nulls: nulls}}, int64(-32)},
+		"bigint":   {&hiveserver.TColumn{I64Val: &hiveserver.TI64Column{Values: []int64{-64, 0}, Nulls: nulls}}, int64(-64)},
+		"double":   {&hiveserver.TColumn{DoubleVal: &hiveserver.TDoubleColumn{Values: []float64{0.5, 0}, Nulls: nulls}}, 0.5},
+		"boolean":  {&hiveserver.TColumn{BoolVal: &hiveserver.TBoolColumn{Values: []bool{true, false}, Nulls: nulls}}, true},
+		"string":   {&hiveserver.TColumn{StringVal: &hiveserver.TStringColumn{Values: []string{"ab", ""}, Nulls: nulls}}, "ab"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			hive := &fakeHive{onFetch: func(call int) *hiveserver.TFetchResultsResp {
+				rows := intRows(false)
+				if call == 1 {
+					rows.Results.Columns = []*hiveserver.TColumn{tc.column}
+				}
+				return rows
+			}}
+			rows, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("SELECT a FROM t")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			var got []any
+			for rows.Next() {
+				var value any
+				if err := rows.Scan(&value); err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, value)
+			}
+			if expected := []any{tc.expected, nil}; rows.Err() != nil || !reflect.DeepEqual(got, expected) {
+				t.Errorf("got %#v, want %#v, error: %v", got, expected, rows.Err())
+			}
+		})
+	}
+}
+
+func TestUnexpectedColumns(t *testing.T) {
+	t.Run("more than in the description", func(t *testing.T) {
+		hive := &fakeHive{onFetch: func(int) *hiveserver.TFetchResultsResp {
+			rows := intRows(false, 1)
+			rows.Results.Columns = append(rows.Results.Columns, rows.Results.Columns[0])
+			return rows
+		}}
+		var id int
+		err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).QueryRow("SELECT id FROM t").Scan(&id)
+		expectError(t, err, "the number of columns is 2")
+	})
+	// This is what's left of a column of a type that Thrift doesn't know. It can be any of them.
+	t.Run("unknown type", func(t *testing.T) {
+		unknown, known := &hiveserver.TColumn{}, intRows(false, 1).Results.Columns[0]
+		_, err := getTotalRows([]*hiveserver.TColumn{unknown, known})
+		expectError(t, err, "Unrecognized column type")
+		cursor := &cursor{queue: []*hiveserver.TColumn{known, unknown}, totalRows: 1}
+		cursor.fetchOneDriver(context.Background(), make([]driver.Value, 2))
+		expectError(t, cursor.Err, "Empty column")
+	})
 }
 
 func TestFetchErrorIsNotRetried(t *testing.T) {
@@ -785,6 +954,116 @@ func TestQueryWithoutResultSet(t *testing.T) {
 	}
 }
 
+func TestQueryWithoutResultSetFails(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet, onStatus: func(int) *hiveserver.TGetOperationStatusResp {
+		resp := operationInState(hiveserver.TOperationState_ERROR_STATE)
+		message := "the table already exists"
+		resp.ErrorMessage = &message
+		return resp
+	}}
+	_, err := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))).Query("CREATE TABLE t (id INT)")
+	expectError(t, err, "the table already exists")
+	hive.read(func() {
+		if hive.openOperations != 0 {
+			t.Errorf("%d operations were left open in the server", hive.openOperations)
+		}
+	})
+}
+
+// --- database/sql ---
+
+func TestNotSupportedByHive(t *testing.T) {
+	hive := &fakeHive{onExecute: noResultSet}
+	db := OpenDB(Config{Host: "127.0.0.1", Port: hive.serveBinary(t, "127.0.0.1:0").port(), Auth: "NOSASL"})
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	for name, run := range map[string]func() error{
+		"exec with parameters":  func() error { _, err := db.Exec("INSERT INTO t VALUES (?)", 1); return err },
+		"query with parameters": func() error { _, err := db.Query("SELECT * FROM t WHERE id = ?", 1); return err },
+		"prepared statement":    func() error { _, err := db.Prepare("SELECT * FROM t"); return err },
+		"transaction":           func() error { _, err := db.Begin(); return err },
+	} {
+		if run() == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+	hive.read(func() {
+		if len(hive.statements) != 0 {
+			t.Errorf("nothing should be sent to the server, it got %q", hive.statements)
+		}
+	})
+	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Errorf("the connection can still be used: %v", err)
+	}
+}
+
+func TestRowsAffected(t *testing.T) {
+	count := 3.0
+	hive := &fakeHive{onExecute: func(statement string, resp *hiveserver.TExecuteStatementResp) {
+		resp.OperationHandle.HasResultSet = false
+		if strings.HasPrefix(statement, "INSERT") {
+			resp.OperationHandle.ModifiedRowCount = &count
+		}
+	}}
+	db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+	result, err := db.Exec("INSERT INTO t VALUES (1), (2), (3)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if affected, err := result.RowsAffected(); err != nil || affected != 3 {
+		t.Errorf("got %d rows, error: %v", affected, err)
+	}
+	if _, err := result.LastInsertId(); err == nil {
+		t.Error("Hive doesn't have it, it should be an error")
+	}
+	if result, err = db.Exec("CREATE TABLE t (id INT)"); err != nil {
+		t.Fatal(err)
+	}
+	if affected, err := result.RowsAffected(); err == nil {
+		t.Errorf("the server didn't say how many rows, but the result has %d", affected)
+	}
+}
+
+// Other packages can wrap the driver, for example to trace the statements, and call its methods directly.
+func TestDriverWithoutDatabaseSQL(t *testing.T) {
+	dsn := binaryDSN((&fakeHive{}).serveBinary(t, "127.0.0.1:0"))
+	hiveDriver := openDB(t, dsn).Driver()
+	if _, err := hiveDriver.Open("127.0.0.1:10000/default"); err == nil {
+		t.Error("expected an error, the DSN isn't valid")
+	}
+	opened, err := hiveDriver.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opened.Close()
+	conn := opened.(*sqlConnection)
+
+	rows, err := conn.Query("SELECT id FROM t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := make([]driver.Value, 1)
+	if err := rows.Next(row); err != nil || row[0] != int64(1) {
+		t.Errorf("got %v, error: %v", row, err)
+	}
+	rows.Close()
+	if _, err := conn.Exec("INSERT INTO t VALUES (1)", nil); err != nil {
+		t.Error(err)
+	}
+
+	parameters := []driver.Value{int64(1)}
+	for name, run := range map[string]func() error{
+		"exec with parameters":  func() error { _, err := conn.Exec("INSERT INTO t VALUES (?)", parameters); return err },
+		"query with parameters": func() error { _, err := conn.Query("SELECT * FROM t WHERE id = ?", parameters); return err },
+		"prepared statement":    func() error { _, err := conn.Prepare("SELECT * FROM t"); return err },
+		"transaction":           func() error { _, err := conn.Begin(); return err },
+	} {
+		if run() == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
 // --- Connecting ---
 
 func TestConnectHonorsContext(t *testing.T) {
@@ -819,6 +1098,19 @@ func TestConnectHonorsContext(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestConnectWithAnEndedContext(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	port := (&fakeHive{}).serveBinary(t, "127.0.0.1:0").port()
+	// database/sql checks the context before calling the connector
+	if _, err := NewConnector(Config{Host: "127.0.0.1", Port: port, Auth: "NOSASL"}).Connect(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("got error %v, want %v", err, context.Canceled)
+	}
+	if _, err := ConnectToMetastoreContext(ctx, "127.0.0.1", port, "NOSASL", nil); !errors.Is(err, context.Canceled) {
+		t.Errorf("metastore: got error %v, want %v", err, context.Canceled)
 	}
 }
 
@@ -1106,6 +1398,70 @@ func TestServerClosesTheConnectionWhileExecuting(t *testing.T) {
 	closes.Store(false)
 	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
 		t.Errorf("the next statement should use a new connection: %v", err)
+	}
+}
+
+// The same with the rest of the requests
+func TestServerClosesTheConnection(t *testing.T) {
+	exec := func(db *sql.DB) error { _, err := db.Exec("INSERT INTO t VALUES (1)"); return err }
+	query := func(db *sql.DB) error {
+		var id int
+		return db.QueryRow("SELECT id FROM t").Scan(&id)
+	}
+	for request, run := range map[string]func(db *sql.DB) error{
+		"GetInfo":              (*sql.DB).Ping,
+		"GetOperationStatus":   exec,
+		"GetResultSetMetadata": query,
+		"FetchResults":         query,
+	} {
+		t.Run(request, func(t *testing.T) {
+			var closes atomic.Bool
+			hive := &fakeHive{onRequest: func(name string) {
+				if name == request && closes.Load() {
+					runtime.Goexit()
+				}
+			}}
+			db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			closes.Store(true)
+			if run(db) == nil {
+				t.Error("expected an error, the server didn't reply")
+			}
+			closes.Store(false)
+			if err := exec(db); err != nil {
+				t.Errorf("the next statement should use a new connection: %v", err)
+			}
+		})
+	}
+}
+
+// The reply to the previous request could still be in the socket. All the next ones would get the wrong reply.
+func TestReplyToAnotherRequest(t *testing.T) {
+	var wrong atomic.Bool
+	hive := &fakeHive{onExecute: noResultSet}
+	processor := thrift.WrapProcessor(hive.processor(), func(name string, next thrift.TProcessorFunction) thrift.TProcessorFunction {
+		return thrift.WrappedTProcessorFunction{Wrapped: func(ctx context.Context, seqID int32, in, out thrift.TProtocol) (bool, thrift.TException) {
+			if wrong.CompareAndSwap(true, false) {
+				seqID--
+			}
+			return next.Process(ctx, seqID, in, out)
+		}}
+	})
+	listener := serveSASL(t, func(conn net.Conn) { replySASL(processor, conn) })
+	db := openDB(t, "hive://127.0.0.1:"+strconv.Itoa(listener.port())+"/default")
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	wrong.Store(true)
+	_, err := db.Exec("INSERT INTO t VALUES (1)")
+	expectError(t, err, "out of order")
+	if _, err := db.Exec("INSERT INTO t VALUES (1)"); err != nil {
+		t.Errorf("the next statement should work: %v", err)
+	}
+	if accepted, _ := listener.counts(); accepted != 2 {
+		t.Errorf("the next statement should use a new connection, %d were opened", accepted)
 	}
 }
 
@@ -1401,6 +1757,35 @@ func TestOldTLSVersion(t *testing.T) {
 	}
 }
 
+func TestUntrustedCertificate(t *testing.T) {
+	certificate, err := tls.X509KeyPair(generateSelfSignedCert(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for transport, auth := range map[string]string{"binary": "NOSASL", "http": "NONE"} {
+		t.Run(transport, func(t *testing.T) {
+			listener := newTrackingListener(t, "127.0.0.1:0")
+			go func() {
+				for {
+					conn, err := listener.Accept()
+					if err != nil {
+						return
+					}
+					go func() {
+						defer conn.Close()
+						tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{certificate}}).Handshake()
+						io.Copy(io.Discard, conn) // Until the client closes it
+					}()
+				}
+			}()
+			db := OpenDB(Config{Host: "127.0.0.1", Port: listener.port(), Auth: auth, TransportMode: transport, TLSConfig: &tls.Config{}})
+			defer db.Close()
+			expectError(t, db.Ping(), "certificate")
+			expectClosedSockets(t, listener)
+		})
+	}
+}
+
 func TestTLSConfiguration(t *testing.T) {
 	dir := t.TempDir()
 	certPEM, keyPEM := generateSelfSignedCert(t)
@@ -1429,6 +1814,26 @@ func TestTLSConfiguration(t *testing.T) {
 		}
 		if _, err := (&Driver{}).OpenConnector("hive://host/default?sslcert=" + certFile); err == nil {
 			t.Error("expected an error with the certificate only in the DSN")
+		}
+	})
+	t.Run("invalid files", func(t *testing.T) {
+		missing := filepath.Join(dir, "missing.pem")
+		for name, config := range map[string]Config{
+			"certificate doesn't exist": {SSLCertFile: missing, SSLKeyFile: keyFile},
+			"CA doesn't exist":          {SSLCAFile: missing},
+			"CA isn't a certificate":    {SSLCAFile: keyFile},
+		} {
+			// If they were ignored it would connect without checking the certificate of the server
+			listener := (&fakeHive{}).serveBinary(t, "127.0.0.1:0")
+			config.Host, config.Port, config.Auth = "127.0.0.1", listener.port(), "NOSASL"
+			db := OpenDB(config)
+			defer db.Close()
+			if err := db.Ping(); err == nil {
+				t.Errorf("%s: expected an error", name)
+			}
+			if accepted, _ := listener.counts(); accepted != 0 {
+				t.Errorf("%s: it shouldn't connect", name)
+			}
 		}
 	})
 	t.Run("own config", func(t *testing.T) {
@@ -1496,12 +1901,6 @@ func openSASL(t *testing.T, mechanism string, reply func(conn net.Conn)) error {
 }
 
 func TestSaslNegotiation(t *testing.T) {
-	expectError := func(t *testing.T, err error, expected string) {
-		t.Helper()
-		if err == nil || !strings.Contains(err.Error(), expected) {
-			t.Errorf("the error should include %q: %v", expected, err)
-		}
-	}
 	t.Run("the server closes the connection", func(t *testing.T) {
 		expectError(t, openSASL(t, "PLAIN", func(conn net.Conn) {}), "EOF")
 	})
@@ -1520,7 +1919,7 @@ func TestSaslNegotiation(t *testing.T) {
 	// Hive sends the last challenge together with the end of the negotiation
 	digest := func(t *testing.T, respond func(rspauth string) string) error {
 		return openSASL(t, "DIGEST-MD5", func(conn net.Conn) {
-			writeSASL(conn, OK, `realm="default",nonce="abc",qop="auth",charset=utf-8,algorithm=md5-sess`)
+			writeSASL(conn, OK, digestChallenge)
 			writeSASL(conn, COMPLETE, "rspauth="+respond(digestResponse(readSASL(conn))))
 		})
 	}
@@ -1531,7 +1930,28 @@ func TestSaslNegotiation(t *testing.T) {
 	})
 	t.Run("DIGEST-MD5 with a server that doesn't know the password", func(t *testing.T) {
 		expectError(t, digest(t, func(string) string { return "wrong" }), "authenticate failed")
+		expectError(t, openSASL(t, "DIGEST-MD5", func(conn net.Conn) {
+			writeSASL(conn, OK, digestChallenge)
+			readSASL(conn)
+			writeSASL(conn, OK, "rspauth=wrong")
+		}), "authenticate failed")
+		expectError(t, openSASL(t, "DIGEST-MD5", func(conn net.Conn) { writeSASL(conn, COMPLETE, "") }), "erroneously indicated")
 	})
+}
+
+func TestDigestMD5(t *testing.T) {
+	hive := &fakeHive{}
+	listener := serveSASL(t, func(conn net.Conn) {
+		writeSASL(conn, OK, digestChallenge)
+		writeSASL(conn, OK, "rspauth="+digestResponse(readSASL(conn)))
+		readSASL(conn)
+		replySASL(hive.processor(), conn)
+	})
+	var id int
+	db := openDB(t, "hive://user:secret@127.0.0.1:"+strconv.Itoa(listener.port())+"/default?auth=DIGEST-MD5")
+	if err := db.QueryRow("SELECT id FROM t").Scan(&id); err != nil || id != 1 {
+		t.Errorf("got %d, error: %v", id, err)
+	}
 }
 
 // The defaults have always been written to the configuration, which can be shared by several goroutines.
@@ -1649,6 +2069,8 @@ func TestMetastoreHonorsContext(t *testing.T) {
 		}
 	})
 }
+
+const digestChallenge = `realm="default",nonce="abc",qop="auth",charset=utf-8,algorithm=md5-sess`
 
 // digestResponse is what the server sends to prove that it also knows the password, see RFC 2831.
 func digestResponse(request string) string {

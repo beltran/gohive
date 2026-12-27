@@ -115,9 +115,11 @@ func TestParseDSN_ErrorsDoNotHaveThePassword(t *testing.T) {
 	if err == nil || strings.Contains(err.Error(), "S3cretWord") || !strings.Contains(err.Error(), `invalid port ":abc"`) {
 		t.Errorf("the error should be about the port: %v", err)
 	}
-	_, err = ParseDSN("hive://host:abc/db")
-	if err == nil || err.Error() != `invalid DSN format: parse "hive://host:abc/db": invalid port ":abc" after host` {
-		t.Errorf("without a password the error should be the one of url.Parse: %v", err)
+	for _, address := range []string{"host", "myUser@host"} {
+		_, err = ParseDSN("hive://" + address + ":abc/db")
+		if err == nil || err.Error() != `invalid DSN format: parse "hive://`+address+`:abc/db": invalid port ":abc" after host` {
+			t.Errorf("without a password the error should be the one of url.Parse: %v", err)
+		}
 	}
 }
 
@@ -147,6 +149,7 @@ func TestParseDSN_Invalid(t *testing.T) {
 		{"missing scheme", "host:10000/db?auth=NONE"},
 		{"missing db", "hive://host:10000?auth=NONE"},
 		{"invalid port", "hive://host:abc/db?auth=NONE"},
+		{"port too big", "hive://host:10000000000000000000/db?auth=NONE"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

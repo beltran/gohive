@@ -49,6 +49,17 @@ type fakeHive struct {
 	onStatus      func(call int) *hiveserver.TGetOperationStatusResp
 	onFetch       func(call int) *hiveserver.TFetchResultsResp
 	onMetadata    func() *hiveserver.TGetResultSetMetadataResp
+	// The status of the replies when cancelling or closing something
+	onCancel       func() *hiveserver.TStatus
+	onClose        func() *hiveserver.TStatus
+	onCloseSession func() *hiveserver.TStatus
+}
+
+func statusFrom(hook func() *hiveserver.TStatus) *hiveserver.TStatus {
+	if hook == nil {
+		return okStatus()
+	}
+	return hook()
 }
 
 func okStatus() *hiveserver.TStatus {
@@ -96,7 +107,7 @@ func (f *fakeHive) CloseSession(ctx context.Context, req *hiveserver.TCloseSessi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.closedSessions++
-	return &hiveserver.TCloseSessionResp{Status: okStatus()}, nil
+	return &hiveserver.TCloseSessionResp{Status: statusFrom(f.onCloseSession)}, nil
 }
 
 func (f *fakeHive) GetInfo(ctx context.Context, req *hiveserver.TGetInfoReq) (*hiveserver.TGetInfoResp, error) {
@@ -165,14 +176,14 @@ func (f *fakeHive) CancelOperation(ctx context.Context, req *hiveserver.TCancelO
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.cancelCalls++
-	return &hiveserver.TCancelOperationResp{Status: okStatus()}, nil
+	return &hiveserver.TCancelOperationResp{Status: statusFrom(f.onCancel)}, nil
 }
 
 func (f *fakeHive) CloseOperation(ctx context.Context, req *hiveserver.TCloseOperationReq) (*hiveserver.TCloseOperationResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.openOperations--
-	return &hiveserver.TCloseOperationResp{Status: okStatus()}, nil
+	return &hiveserver.TCloseOperationResp{Status: statusFrom(f.onClose)}, nil
 }
 
 func (f *fakeHive) GetResultSetMetadata(ctx context.Context, req *hiveserver.TGetResultSetMetadataReq) (*hiveserver.TGetResultSetMetadataResp, error) {
