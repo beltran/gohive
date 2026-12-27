@@ -2,8 +2,9 @@
 
 # Runs in both modules the tests that have to pass with every server, the ones of real_server_test.go.
 # It starts the server in Docker and removes it at the end:
-#   scripts/servers.sh hive
+#   scripts/servers.sh hive [VERSION]     Without a version, the 3.1.3 of the integration tests
 #   scripts/servers.sh spark [TAG]
+#   scripts/servers.sh kyuubi [VERSION]   Its images are only for amd64
 #   scripts/servers.sh impala [VERSION]   Its images are only for amd64, and they take several GB
 
 set -eu
@@ -57,14 +58,23 @@ function stop() {
     for container in $CONTAINERS; do
         docker rm -f -v "$container" > /dev/null 2>&1 || true
     done
-    if [ "$SERVER" = "hive" ]; then
+    if [ "$SERVER" = "hive" ] && [ -z "$CONTAINERS" ]; then
         bash scripts/hive.sh stop
     fi
 }
 
 function hive() {
-    bash scripts/hive.sh start binary-none
+    if [ -z "$1" ]; then
+        bash scripts/hive.sh start binary-none
+        run_tests 127.0.0.1:10000 NONE binary
+        return
+    fi
+    run hive -p 10000:10000 -p 10001:10001 -e SERVICE_NAME=hiveserver2 \
+        -e SERVICE_OPTS=-Dhive.server2.transport.mode=all "apache/hive:$1"
+    wait_for hive 10000
+    wait_for hive 10001
     run_tests 127.0.0.1:10000 NONE binary
+    run_tests 127.0.0.1:10001 NONE http
 }
 
 function spark() {
@@ -79,6 +89,15 @@ function spark() {
     wait_for spark-http 10000
     run_tests 127.0.0.1:10000 NONE binary
     run_tests 127.0.0.1:10001 NONE http
+}
+
+function kyuubi() {
+    # It starts Spark with the first connection
+    run kyuubi -p 10009:10009 -p 10010:10010 -v "$PWD/scripts/kyuubi:/opt/kyuubi/conf:ro" "apache/kyuubi:$1-spark"
+    wait_for kyuubi 10009
+    wait_for kyuubi 10010
+    run_tests 127.0.0.1:10009 NONE binary
+    run_tests 127.0.0.1:10010 NONE http
 }
 
 function impala() {
@@ -99,16 +118,17 @@ function impala() {
 }
 
 case "$SERVER" in
-    hive|spark|impala) ;;
-    *) sed -n '3,7p' "$0"; exit 1 ;;
+    hive|spark|kyuubi|impala) ;;
+    *) sed -n '3,8p' "$0"; exit 1 ;;
 esac
 
 trap stop EXIT
 docker network inspect $NETWORK > /dev/null 2>&1 || docker network create $NETWORK > /dev/null
 
 case "$SERVER" in
-    hive) hive ;;
+    hive) hive "${2:-}" ;;
     spark) spark "${2:-3.5.10-scala}" ;;
+    kyuubi) kyuubi "${2:-1.13.0}" ;;
     impala) impala "${2:-4.5.3}" ;;
 esac
 
