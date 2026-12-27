@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"io"
 	"reflect"
 	"strings"
@@ -45,6 +46,8 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		HiveConfiguration: dsn.HiveConfiguration,
 		FetchSize:         dsn.FetchSize,
 		MaxSize:           dsn.MaxSize,
+		ParseTime:         dsn.ParseTime,
+		Loc:               dsn.Loc,
 	}.connectConfiguration()
 	if err != nil {
 		return nil, err
@@ -195,7 +198,7 @@ func (c *sqlConnection) Exec(query string, args []driver.Value) (driver.Result, 
 
 // ExecContext executes a query that doesn't return rows.
 func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
-	query, err := interpolate(query, args, time.UTC)
+	query, err := interpolate(query, args, c.conn.configuration.Loc)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +232,7 @@ func (c *sqlConnection) Query(query string, args []driver.Value) (driver.Rows, e
 
 // QueryContext executes a query that may return rows.
 func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	query, err := interpolate(query, args, time.UTC)
+	query, err := interpolate(query, args, c.conn.configuration.Loc)
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +345,54 @@ func (r *rows) Next(dest []driver.Value) error {
 
 	// Fetch the row directly into the destination slice
 	r.cursor.fetchOneDriver(r.ctx, dest)
+	if r.cursor.Err == nil && r.cursor.conn.configuration.ParseTime {
+		return r.parseTimes(dest)
+	}
 	return r.cursor.Err
+}
+
+// parseTimes changes the text of the dates and timestamps of a row to time.Time.
+func (r *rows) parseTimes(row []driver.Value) error {
+	r.loadDescription()
+	if r.descriptionErr != nil {
+		return r.descriptionErr
+	}
+	for i, column := range r.description {
+		if text, ok := row[i].(string); ok && isTime(column[1]) {
+			value, err := parseTime(text, r.cursor.conn.configuration.Loc)
+			if err != nil {
+				return fmt.Errorf("can't read the column %q as a time.Time: %w", column[0], err)
+			}
+			row[i] = value
+		}
+	}
+	return nil
+}
+
+func isTime(columnType string) bool {
+	return columnType == "DATE_TYPE" || columnType == "TIMESTAMP_TYPE" || columnType == "TIMESTAMPLOCALTZ_TYPE"
+}
+
+// parseTime reads a date or a timestamp, with fractions of a second or not. The ones that don't have a zone are in loc.
+func parseTime(text string, loc *time.Location) (time.Time, error) {
+	if len(text) <= len(time.DateOnly) {
+		return time.ParseInLocation(time.DateOnly, text, loc)
+	}
+	day, hour, _ := strings.Cut(text, " ")
+	hour, zone, hasZone := strings.Cut(hour, " ")
+	if !hasZone {
+		return time.ParseInLocation(time.DateTime, text, loc)
+	}
+	// The TIMESTAMP WITH LOCAL TIME ZONE of Hive ends in a zone, like UTC, Europe/Madrid or +01:00
+	if value, err := time.Parse(time.DateTime+" Z07:00", text); err == nil {
+		return value.In(loc), nil
+	}
+	location, err := time.LoadLocation(zone)
+	if err != nil {
+		return time.Time{}, err
+	}
+	value, err := time.ParseInLocation(time.DateTime, day+" "+hour, location)
+	return value.In(loc), err
 }
 
 // ColumnTypeScanType returns the scan type for the given column index
@@ -353,6 +403,9 @@ func (r *rows) ColumnTypeScanType(index int) reflect.Type {
 	r.loadDescription()
 	if index >= len(r.description) {
 		return nil
+	}
+	if r.cursor.conn.configuration.ParseTime && isTime(r.description[index][1]) {
+		return reflect.TypeOf(time.Time{})
 	}
 	colType := strings.TrimSuffix(strings.ToUpper(r.description[index][1]), "_TYPE")
 	switch colType {

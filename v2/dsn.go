@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // defaultAuth is the default of hive.server2.authentication in Hive
@@ -28,6 +29,8 @@ type DSN struct {
 	HTTPPath          string
 	FetchSize         int64  // 0 if it isn't set
 	MaxSize           uint32 // 0 if it isn't set
+	ParseTime         bool
+	Loc               *time.Location // nil if it isn't set
 }
 
 // parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
@@ -127,13 +130,25 @@ func ParseDSN(dsn string) (*DSN, error) {
 		}
 		parsedDSN.MaxSize = uint32(size)
 	}
+	if parseTime := query.Get("parseTime"); parseTime != "" {
+		parsedDSN.ParseTime, err = strconv.ParseBool(parseTime)
+		if err != nil {
+			return nil, fmt.Errorf("invalid parseTime %q: it has to be true or false", parseTime)
+		}
+	}
+	if loc := query.Get("loc"); loc != "" {
+		parsedDSN.Loc, err = time.LoadLocation(loc)
+		if err != nil {
+			return nil, fmt.Errorf("invalid loc %q: %w", loc, err)
+		}
+	}
 
 	// Collect all other query parameters as Hive configuration properties
 	for key, values := range query {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
 			key == "httpPath" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
-			key == "fetchSize" || key == "maxSize" {
+			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" {
 			continue
 		}
 		if len(values) > 0 {

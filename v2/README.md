@@ -82,12 +82,24 @@ Use them for the data that comes from a user, instead of `fmt.Sprintf`. Hive's p
 
 - They are only for values, not for the names of tables or columns, nor for commands like `SET`.
 - The types are `bool`, integers, floats, `string`, `[]byte`, `time.Time`, `nil`, and any `driver.Valuer` that returns one of them.
-- `[]byte` is written as a BINARY and `time.Time` as a TIMESTAMP in UTC. If the server doesn't convert a value to the type of the column, use `CAST(? AS DECIMAL(10,2))`.
+- `[]byte` is written as a BINARY and `time.Time` as a TIMESTAMP, in the zone of the [next section](#dates-and-timestamps). If the server doesn't convert a value to the type of the column, use `CAST(? AS DECIMAL(10,2))`.
+- `PARTITION (day = ?)` only accepts literals, so there a date or a negative number has to be a string, for example `day.Format(time.DateOnly)`.
 - A `string` has to be UTF-8 text without NUL characters. For other data use `[]byte`.
 - A `?` in a string, a quoted name or a comment isn't a parameter. Statements with something that not all the servers read in the same way, like a comment inside of another, can't have parameters.
 - Named parameters, `sql.Named`, aren't supported.
 - `db.Prepare` works, but it isn't faster, because Hive doesn't prepare statements.
 - The server can write the statement in its logs, with the values.
+
+## Dates and timestamps
+The columns with a DATE or a TIMESTAMP are read as text. With `parseTime=true` they are `time.Time`:
+``` go
+db, err := sql.Open("hive", "hive://hs2.example.com:10000/default?parseTime=true&loc=Europe%2FMadrid")
+```
+`loc` is their time zone, UTC if it's not set. The `time.Time` parameters are also written in it.
+- In Hive they don't have a zone, so it's the one that the data was written in. The type TIMESTAMP WITH LOCAL TIME ZONE does have one, and it's converted to `loc`.
+- In Spark a TIMESTAMP is an instant that is shown in the zone of the session, so `loc` has to be the same as `spark.sql.session.timeZone`.
+
+In `Config` (see [Programmatic Connection](#programmatic-connection-hiveconnector)) they are `ParseTime` and `Loc`.
 
 ## Supported connections
 ### Connect with SASL KERBEROS:

@@ -257,6 +257,41 @@ func TestRealServerParameters(t *testing.T) {
 	}
 }
 
+func TestRealServerTimes(t *testing.T) {
+	madrid, err := time.LoadLocation("Europe/Madrid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := openRealServer(t, func(config *Config) {
+		config.ParseTime, config.Loc = true, madrid
+		if os.Getenv("SERVER") == "hive" {
+			config.HiveConfiguration = map[string]string{"hive.local.time.zone": "America/New_York"}
+		}
+	})
+	midnight := time.Date(2026, 12, 27, 0, 0, 0, 0, madrid)
+	sent := time.Date(2026, 6, 27, 10, 20, 30, 123456000, time.UTC)
+	var day, timestamp, received time.Time
+	var null sql.NullTime
+	var equal bool
+	err = db.QueryRow("SELECT CAST('2026-12-27' AS DATE), CAST('2026-12-27 10:20:30.5' AS TIMESTAMP), ?, CAST(NULL AS TIMESTAMP), "+
+		"CAST('2026-12-27' AS DATE) = ?", sent, midnight).Scan(&day, &timestamp, &received, &null, &equal)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !day.Equal(midnight) || !timestamp.Equal(midnight.Add(10*time.Hour+20*time.Minute+30500*time.Millisecond)) || null.Valid {
+		t.Errorf("got %v, %v and %v", day, timestamp, null)
+	}
+	if !received.Equal(sent) || !equal {
+		t.Errorf("got %v, want %v. The date is equal to midnight: %v", received, sent, equal)
+	}
+	if os.Getenv("SERVER") == "hive" {
+		err := db.QueryRow("SELECT CAST('2026-12-27 10:20:30 UTC' AS TIMESTAMP WITH LOCAL TIME ZONE)").Scan(&received)
+		if want := time.Date(2026, 12, 27, 10, 20, 30, 0, time.UTC); err != nil || !received.Equal(want) {
+			t.Errorf("got %v, want %v, error: %v", received, want, err)
+		}
+	}
+}
+
 func TestRealServerPreparedStatement(t *testing.T) {
 	db := openRealServer(t, nil)
 	table := newTable(t, db)

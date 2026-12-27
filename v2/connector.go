@@ -9,6 +9,7 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"os"
+	"time"
 )
 
 // Config holds everything needed to connect to Hive/Impala via gohive v2.
@@ -30,6 +31,12 @@ type Config struct {
 	HiveConfiguration map[string]string
 	FetchSize         int64  // How many rows to get in each request, 1000 by default
 	MaxSize           uint32 // Maximum size in bytes of a message in binary mode, 16384000 by default. NOSASL doesn't have one
+
+	// ParseTime makes the DATE and TIMESTAMP columns time.Time, instead of string.
+	ParseTime bool
+	// Loc is the time zone of the dates and timestamps of the server, UTC by default. It's used to read the columns with
+	// ParseTime, and to write the time.Time parameters.
+	Loc *time.Location
 }
 
 var _ driver.Connector = (*HiveConnector)(nil)
@@ -82,6 +89,8 @@ func (cfg Config) connectConfiguration() (*connectConfiguration, error) {
 		connCfg.FetchSize = cfg.FetchSize
 	}
 	connCfg.MaxSize = cmp.Or(cfg.MaxSize, connCfg.MaxSize)
+	connCfg.ParseTime = cfg.ParseTime
+	connCfg.Loc = cmp.Or(cfg.Loc, time.UTC)
 
 	var err error
 	connCfg.TLSConfig, err = cfg.tlsConfig()

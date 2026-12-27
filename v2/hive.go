@@ -93,6 +93,8 @@ type connectConfiguration struct {
 	HttpTimeout          time.Duration
 	DialContext          dialContextFunc
 	DisableKeepAlives    bool
+	ParseTime            bool
+	Loc                  *time.Location
 	// Maximum length of the data in bytes. Used for SASL.
 	MaxSize uint32
 }
@@ -111,6 +113,7 @@ func newConnectConfiguration() *connectConfiguration {
 		TLSConfig:            nil,
 		ZookeeperNamespace:   zookeeperDefaultNamespace,
 		MaxSize:              defaultMaxLength,
+		Loc:                  time.UTC,
 	}
 }
 
