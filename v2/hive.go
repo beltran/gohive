@@ -409,12 +409,21 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		return nil, err
 	}
 
+	opened := make(chan struct{}) // It's closed when the server has replied to the request for a session
+	var opening bool
 	stop := conn.abortWhenDone(ctx)
 	defer func() {
-		if !stop() {
+		// The context may have ended without having called closeSocket yet, then stop returns true
+		if !stop() || ctx.Err() != nil {
 			// The connection was aborted. The server may not be replying, don't wait for it.
 			result, err = nil, ctx.Err()
-			go conn.close()
+			conn.closeSocket()
+			go func() {
+				if opening {
+					<-opened // To close the session too
+				}
+				conn.close()
+			}()
 		} else if err != nil {
 			conn.close()
 		}
@@ -434,9 +443,28 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	openSession.Configuration = configuration.HiveConfiguration
 	openSession.Username = &configuration.Username
 	openSession.Password = &configuration.Password
-	response, err := conn.client.OpenSession(ctx, openSession)
-	if err != nil {
-		return nil, err
+
+	// In http mode the session stays open in the server if the context interrupts the request, because its ID is lost.
+	// So it goes on without the caller. In binary mode the socket is closed, and that also closes the session.
+	var response *hiveserver.TOpenSessionResp
+	var openErr error
+	opening = true
+	go func() {
+		defer close(opened)
+		requestCtx, stop := withGracePeriod(ctx, closeSessionTimeout)
+		defer stop()
+		response, openErr = conn.client.OpenSession(requestCtx, openSession)
+		if openErr == nil && success(safeStatus(response.GetStatus())) {
+			conn.sessionHandle = response.SessionHandle
+		}
+	}()
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if openErr != nil {
+		return nil, openErr
 	}
 	if !success(safeStatus(response.GetStatus())) {
 		return nil, newStatusError("Error opening the session", response.GetStatus())
@@ -444,14 +472,14 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	if response.SessionHandle == nil {
 		return nil, errors.New("Error opening the session: the server didn't return a session")
 	}
-	conn.sessionHandle = response.SessionHandle
 
 	if configuration.Database != "" {
 		cursor := conn.cursor()
-		defer cursor.close(ctx)
 		cursor.exec(ctx, "USE "+quoteDatabase(configuration.Database))
-		if cursor.Err != nil {
-			return nil, cursor.Err
+		err := cursor.Err
+		cursor.close(ctx) // Before setting gracePeriod, that would make it wait longer than the context
+		if err != nil {
+			return nil, err
 		}
 	}
 
