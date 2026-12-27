@@ -229,6 +229,61 @@ func TestStatementOptionsAndContext(t *testing.T) {
 	})
 }
 
+func TestServerTimeout(t *testing.T) {
+	for _, test := range []struct {
+		option   string
+		timeout  time.Duration
+		expected int64
+	}{
+		{"", time.Minute, 0},
+		{"&serverTimeout=true", 0, 0},
+		{"&serverTimeout=true", 90*time.Second + 500*time.Millisecond, 91},
+		{"&serverTimeout=true", 500 * time.Millisecond, 1},
+	} {
+		hive := &fakeHive{onExecute: noResultSet}
+		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))+test.option)
+		ctx, cancel := context.WithCancel(context.Background())
+		if test.timeout > 0 {
+			ctx, cancel = context.WithTimeout(ctx, test.timeout)
+		}
+		if _, err := db.ExecContext(ctx, "INSERT"); err != nil {
+			t.Error(err)
+		}
+		cancel()
+		hive.read(func() {
+			if got := hive.serverTimeouts[1]; got != test.expected {
+				t.Errorf("%q with %v: got %d, want %d", test.option, test.timeout, got, test.expected)
+			}
+		})
+	}
+}
+
+func TestServerStopsTheStatement(t *testing.T) {
+	for _, test := range []struct {
+		state    hiveserver.TOperationState
+		timeout  time.Duration
+		expected bool // Whether it's because of the time
+	}{
+		{hiveserver.TOperationState_TIMEDOUT_STATE, time.Minute, true},
+		{hiveserver.TOperationState_CANCELED_STATE, time.Minute, false},
+		{hiveserver.TOperationState_CANCELED_STATE, -time.Second, true}, // Kyuubi
+		{hiveserver.TOperationState_ERROR_STATE, -time.Second, false},
+	} {
+		hive := &fakeHive{onStatus: func(int) *hiveserver.TGetOperationStatusResp { return operationInState(test.state) }}
+		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0")))
+		if err := db.Ping(); err != nil {
+			t.Fatal(err)
+		}
+		// With a context that doesn't end, the reply is always the one of the server
+		_, err := db.ExecContext(deadlineOnly{t.Context(), time.Now().Add(test.timeout)}, "INSERT")
+		var hiveErr HiveError
+		if errors.Is(err, context.DeadlineExceeded) != test.expected || !errors.As(err, &hiveErr) {
+			t.Errorf("%+v: got error %v", test, err)
+		}
+		expectError(t, err, test.state.String())
+	}
+}
+
 func ExampleWithQueryID() {
 	ctx := WithQueryID(context.Background(), func(id string) { fmt.Println("running", id) })
 	statementOptionsFrom(ctx).onQueryID("hive_20261227")

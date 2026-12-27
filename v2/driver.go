@@ -57,6 +57,7 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		SocketTimeout:     dsn.SocketTimeout,
 		HTTPTimeout:       dsn.HTTPTimeout,
 		PollInterval:      dsn.PollInterval,
+		ServerTimeout:     dsn.ServerTimeout,
 	}.connectConfiguration()
 	if err != nil {
 		return nil, err

@@ -231,6 +231,9 @@ A statement can take longer than `socketTimeout` or `httpTimeout`, because the d
 
 `pollInterval=1s` (`PollInterval`) is how often the driver asks if a statement has finished, 200 ms by default.
 
+### In the server
+When the context of a statement ends, the driver cancels it. If the program dies or loses the network it can't, and the server may go on. With `serverTimeout=true` (`ServerTimeout`) the driver sends the time that the context has left, and the server stops the statement by itself. It works with Hive, Spark and Kyuubi. Impala ignores it, and Flink rejects the statements that have a limit.
+
 ## Proxies and tunnels
 `DialContext` in `Config` opens the connections, for example through SSH:
 ``` go

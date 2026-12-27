@@ -510,6 +510,51 @@ func TestRealServerQueryIDAndLogs(t *testing.T) {
 	}
 }
 
+func TestRealServerTimeout(t *testing.T) {
+	db := openRealServer(t, func(config *Config) {
+		impalaOptions(config)
+		config.ServerTimeout = true
+	})
+	if err := db.Ping(); err != nil {
+		t.Fatal(err)
+	}
+	// Without the driver cancelling it, only the server can stop the statement
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	err = conn.Raw(func(raw any) error {
+		ctx := deadlineOnly{t.Context(), time.Now().Add(2 * time.Second)}
+		start := time.Now()
+		_, err := raw.(*sqlConnection).ExecContext(ctx, slowQuery(15*time.Second), nil)
+		t.Logf("after %v: %v", time.Since(start), err)
+		return err
+	})
+	switch os.Getenv("SERVER") {
+	case "impala":
+		if err != nil { // It ignores the limit
+			t.Error(err)
+		}
+	case "flink":
+		if err == nil || errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Flink should reject it: %v", err)
+		}
+	default:
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("got error %v, want %v", err, context.DeadlineExceeded)
+		}
+	}
+}
+
+// deadlineOnly is a context with a deadline that never ends.
+type deadlineOnly struct {
+	context.Context
+	deadline time.Time
+}
+
+func (d deadlineOnly) Deadline() (time.Time, bool) { return d.deadline, true }
+
 func TestRealServerErrors(t *testing.T) {
 	db := openRealServer(t, nil)
 	_, err := db.Query("SELECT * FROM missing_table")

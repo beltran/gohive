@@ -268,6 +268,7 @@ func TestDSNOptions(t *testing.T) {
 		"parseTime": {"true"}, "loc": {"Europe/Madrid"},
 		"ssl": {"true"}, "sslca": {"/ca.pem"},
 		"connectTimeout": {"5s"}, "socketTimeout": {"1m30s"}, "httpTimeout": {"2m"}, "pollInterval": {"50ms"},
+		"serverTimeout":      {"true"},
 		"hive.exec.parallel": {"true"},
 	}
 	dsn, err := ParseDSN("hive://host/db?" + options.Encode())
@@ -281,10 +282,14 @@ func TestDSNOptions(t *testing.T) {
 	if want := []time.Duration{5 * time.Second, 90 * time.Second, 2 * time.Minute, 50 * time.Millisecond}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got the times %v, want %v", got, want)
 	}
+	if !dsn.ServerTimeout {
+		t.Errorf("got %+v", dsn)
+	}
 	if want := map[string]string{"hive.exec.parallel": "true"}; !reflect.DeepEqual(dsn.HiveConfiguration, want) {
 		t.Errorf("only the Hive properties should be sent to the server: %v", dsn.HiveConfiguration)
 	}
-	for _, option := range []string{"ssl=yes", "parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon"} {
+	for _, option := range []string{"ssl=yes", "parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon",
+		"serverTimeout=10s"} {
 		name, _, _ := strings.Cut(option, "=")
 		_, err := sql.Open("hive", "hive://host/db?"+option)
 		expectError(t, err, "invalid "+name)
@@ -301,9 +306,10 @@ func TestConfiguration(t *testing.T) {
 		Username: "user", Password: "password", Database: "db", Service: "impala", TransportMode: "http", HTTPPath: "path",
 		HiveConfiguration: map[string]string{"a": "b"}, FetchSize: 5, MaxSize: 6, ParseTime: true, Loc: madrid,
 		ConnectTimeout: time.Second, SocketTimeout: 2 * time.Second, HttpTimeout: 3 * time.Second, PollIntervalInMillis: 4,
+		ServerTimeout: true,
 	}
 	fromDSN, err := (&Driver{}).OpenConnector("hive://user:password@host/db?transport=http&httpPath=path&service=impala&a=b&fetchSize=5&maxSize=6&" +
-		"parseTime=true&loc=Europe/Madrid&connectTimeout=1s&socketTimeout=2s&httpTimeout=3s&pollInterval=4ms")
+		"parseTime=true&loc=Europe/Madrid&connectTimeout=1s&socketTimeout=2s&httpTimeout=3s&pollInterval=4ms&serverTimeout=true")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -322,6 +328,7 @@ func TestConfiguration(t *testing.T) {
 			Username: "user", Password: "password", Database: "db", Service: "impala", TransportMode: "http", HTTPPath: "path",
 			HiveConfiguration: map[string]string{"a": "b"}, FetchSize: 5, MaxSize: 6, ParseTime: true, Loc: madrid,
 			ConnectTimeout: time.Second, SocketTimeout: 2 * time.Second, HTTPTimeout: 3 * time.Second, PollInterval: 4 * time.Millisecond,
+			ServerTimeout: true,
 		}, expected},
 		{Config{}, defaults},
 		{Config{PollInterval: time.Microsecond}, &fastest}, // With 0 it would ask all the time

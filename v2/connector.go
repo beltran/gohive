@@ -53,6 +53,10 @@ type Config struct {
 	PollInterval time.Duration
 	// DialContext opens the connections, for example through a proxy. By default it's the one of net.Dialer.
 	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
+
+	// ServerTimeout sends the time that the context has left with each statement, for the server to stop it even if the
+	// program can't cancel it. Flink rejects the statements with a limit.
+	ServerTimeout bool
 }
 
 var _ driver.Connector = (*HiveConnector)(nil)
@@ -114,6 +118,7 @@ func (cfg Config) connectConfiguration() (*connectConfiguration, error) {
 		connCfg.PollIntervalInMillis = max(1, int(cfg.PollInterval.Milliseconds()))
 	}
 	connCfg.DialContext = cfg.DialContext
+	connCfg.ServerTimeout = cfg.ServerTimeout
 
 	var err error
 	connCfg.TLSConfig, err = cfg.tlsConfig()

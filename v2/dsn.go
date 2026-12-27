@@ -37,6 +37,7 @@ type DSN struct {
 	SocketTimeout     time.Duration
 	HTTPTimeout       time.Duration
 	PollInterval      time.Duration
+	ServerTimeout     bool
 }
 
 // parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
@@ -102,6 +103,12 @@ func ParseDSN(dsn string) (*DSN, error) {
 
 	// Parse query parameters
 	query := u.Query()
+	if serverTimeout := query.Get("serverTimeout"); serverTimeout != "" {
+		parsedDSN.ServerTimeout, err = strconv.ParseBool(serverTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("invalid serverTimeout %q: it has to be true or false", serverTimeout)
+		}
+	}
 	if auth := query.Get("auth"); auth != "" {
 		parsedDSN.Auth = auth
 	}
@@ -177,7 +184,8 @@ func ParseDSN(dsn string) (*DSN, error) {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
 			key == "httpPath" || key == "ssl" || key == "sslca" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
-			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" || durations[key] != nil {
+			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" ||
+			key == "serverTimeout" || durations[key] != nil {
 			continue
 		}
 		if len(values) > 0 {

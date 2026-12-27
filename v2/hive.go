@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
@@ -95,6 +96,8 @@ type connectConfiguration struct {
 	DisableKeepAlives    bool
 	ParseTime            bool
 	Loc                  *time.Location
+	// Send the time that the context has left to the server, for it to stop the statement
+	ServerTimeout bool
 	// Maximum length of the data in bytes. Used for SASL.
 	MaxSize uint32
 }
@@ -620,6 +623,10 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	executeReq.Statement = query
 	executeReq.ConfOverlay = c.options.settings
 	executeReq.RunAsync = c.isAsync(ctx)
+	if deadline, ok := ctx.Deadline(); ok && c.conn.configuration.ServerTimeout {
+		// In seconds, rounded up: 0 is without a limit
+		executeReq.QueryTimeout = max(1, int64(math.Ceil(time.Until(deadline).Seconds())))
+	}
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
 	requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
@@ -696,13 +703,21 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 		switch *response.OperationState {
 		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
 			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
-			return HiveError{
+			err := HiveError{
 				Message:   response.GetErrorMessage(),
 				ErrorCode: int(response.GetErrorCode()),
 				SQLState:  response.GetSqlState(),
 				text: fmt.Sprintf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
 					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
 			}
+			// Kyuubi says that it was canceled
+			deadline, ok := ctx.Deadline()
+			expired := ok && !time.Now().Before(deadline) && *response.OperationState == hiveserver.TOperationState_CANCELED_STATE
+			if expired || *response.OperationState == hiveserver.TOperationState_TIMEDOUT_STATE {
+				// The message of the server is empty
+				return fmt.Errorf("%w (%w)", err, context.DeadlineExceeded)
+			}
+			return err
 		}
 		if !isRunning(response.OperationState) {
 			return nil
