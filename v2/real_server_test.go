@@ -547,13 +547,49 @@ func TestRealServerTimeout(t *testing.T) {
 	}
 }
 
-// deadlineOnly is a context with a deadline that never ends.
+// deadlineOnly is a context with a deadline that doesn't end.
 type deadlineOnly struct {
 	context.Context
 	deadline time.Time
 }
 
 func (d deadlineOnly) Deadline() (time.Time, bool) { return d.deadline, true }
+
+// ZOOKEEPER is its address and ZOOKEEPER_NAMESPACE where the server is registered. Its name there only exists inside of
+// Docker, but the port is the same outside.
+func TestRealServerZooKeeper(t *testing.T) {
+	zookeeper := os.Getenv("ZOOKEEPER")
+	if zookeeper == "" {
+		t.Skip("it needs a server that is registered in ZooKeeper")
+	}
+	if os.Getenv("SERVER") == "kyuubi" && os.Getenv("TRANSPORT") == "http" {
+		t.Skip("Kyuubi only registers its binary port")
+	}
+	var published []string
+	host, _, _ := net.SplitHostPort(os.Getenv("SERVER_ADDRESS"))
+	db := openRealServer(t, func(config *Config) {
+		*config = Config{
+			ZooKeeper: []string{"zookeeper"}, ZooKeeperNamespace: os.Getenv("ZOOKEEPER_NAMESPACE"), TransportMode: config.TransportMode,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				published = append(published, address)
+				if address == "zookeeper:2181" {
+					return (&net.Dialer{}).DialContext(ctx, network, zookeeper)
+				}
+				_, port, err := net.SplitHostPort(address)
+				if err != nil {
+					return nil, err
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(host, port))
+			},
+		}
+	})
+	var one int
+	err := db.QueryRow("SELECT 1").Scan(&one)
+	t.Logf("connected to %q", published)
+	if err != nil || one != 1 {
+		t.Errorf("got %d, error: %v", one, err)
+	}
+}
 
 func TestRealServerErrors(t *testing.T) {
 	db := openRealServer(t, nil)

@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
 	"math"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptrace"
 	"os/user"
 	"regexp"
 	"strconv"
@@ -166,6 +168,36 @@ func connect(ctx context.Context, host string, port int, auth string,
 	return innerConnect(ctx, host, port, auth, configuration)
 }
 
+// retryableError is one that isNetworkError can't recognize by its type.
+type retryableError struct {
+	error
+}
+
+func (e retryableError) Unwrap() error {
+	return e.error
+}
+
+// isNetworkError returns whether connecting again, or to another server, could work. It has to be false if the server
+// has replied something, like a wrong password: repeating it could lock the account. And also if it takes too long to
+// reply to the login, because it could be opening a session each time.
+func isNetworkError(err error) bool {
+	var retryable retryableError
+	if errors.As(err, &retryable) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial":
+			return true
+		case "remote error", "local error": // The alerts of TLS
+			return false
+		}
+		return !opErr.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 // dial opens a TCP connection, honoring the custom dial function if there is one
 func (c *connectConfiguration) dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if c.ConnectTimeout > 0 {
@@ -174,7 +206,11 @@ func (c *connectConfiguration) dial(ctx context.Context, network, addr string) (
 		defer cancel()
 	}
 	if c.DialContext != nil {
-		return c.DialContext(ctx, network, addr)
+		conn, err := c.DialContext(ctx, network, addr)
+		if err != nil {
+			err = retryableError{err} // It can be of any type, the ones of net.Dialer are net.OpError
+		}
+		return conn, err
 	}
 	return (&net.Dialer{}).DialContext(ctx, network, addr)
 }
@@ -200,6 +236,9 @@ func dialBinary(ctx context.Context, host string, port int, configuration *conne
 	tlsConn := tls.Client(netConn, tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		netConn.Close()
+		if ctx.Err() != nil {
+			err = retryableError{err} // It took too long, but nothing has been sent yet
+		}
 		return nil, err
 	}
 	return tlsConn, nil
@@ -416,11 +455,15 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	// So it goes on without the caller. In binary mode the socket is closed, and that also closes the session.
 	var response *hiveserver.TOpenSessionResp
 	var openErr error
+	var connected atomic.Bool // Only in http mode, in binary mode it already is
 	opening = true
 	go func() {
 		defer close(opened)
 		requestCtx, stop := withGracePeriod(ctx, closeSessionTimeout)
 		defer stop()
+		requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		})
 		response, openErr = conn.client.OpenSession(requestCtx, openSession)
 		if openErr == nil && success(safeStatus(response.GetStatus())) {
 			conn.sessionHandle = response.SessionHandle
@@ -432,6 +475,10 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		return nil, ctx.Err()
 	}
 	if openErr != nil {
+		var netErr net.Error
+		if conn.httpClient != nil && !connected.Load() && errors.As(openErr, &netErr) && netErr.Timeout() {
+			openErr = retryableError{openErr} // It took too long, but nothing has been sent yet
+		}
 		return nil, openErr
 	}
 	if !success(safeStatus(response.GetStatus())) {

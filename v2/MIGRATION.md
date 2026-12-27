@@ -95,13 +95,10 @@ func main() {
 }
 ```
 
-### 2. Logs
+### 2. ZooKeeper and logs
 
+- `ConnectZookeeper` is `serviceDiscoveryMode=zooKeeper` in the connection string, see the [README](README.md#connect-through-zookeeper). If a server rejects the connection, for example because of the password, it doesn't try the others.
 - `cursor.Logs` and `cursor.FetchLogs` are `gohive.WithLogs`, see the [README](README.md#settings-query-id-and-logs-of-a-statement).
-
-### 3. Unsupported Features
-
-Connecting via Zookeeper isn't supported at the moment in version 2.0.
 
 ## Migration Steps
 

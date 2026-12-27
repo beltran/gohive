@@ -36,7 +36,10 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		return nil, err
 	}
 
-	config, err := Config{
+	config := Config{
+		Host:              dsn.Host,
+		Port:              dsn.Port,
+		Auth:              dsn.Auth,
 		Username:          dsn.Username,
 		Password:          dsn.Password,
 		Database:          dsn.Database,
@@ -57,26 +60,29 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		SocketTimeout:     dsn.SocketTimeout,
 		HTTPTimeout:       dsn.HTTPTimeout,
 		PollInterval:      dsn.PollInterval,
-		ServerTimeout:     dsn.ServerTimeout,
-	}.connectConfiguration()
-	if err != nil {
+
+		ZooKeeper:            dsn.ZooKeeper,
+		ZooKeeperNamespace:   dsn.ZooKeeperNamespace,
+		ConnectRetries:       dsn.ConnectRetries,
+		ConnectRetryInterval: dsn.ConnectRetryInterval,
+		ServerTimeout:        dsn.ServerTimeout,
+	}
+	// The files are only read once
+	if config.TLSConfig, err = config.tlsConfig(); err != nil {
 		return nil, err
 	}
-	return &connector{host: dsn.Host, port: dsn.Port, auth: dsn.Auth, config: config}, nil
+	return &connector{config: config}, nil
 }
 
 // connector implements driver.Connector
 type connector struct {
-	host   string
-	port   int
-	auth   string
-	config *connectConfiguration
+	config Config
 }
 
 // Connect returns a connection to the database.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	// Connect to Hive
-	conn, err := connect(ctx, c.host, c.port, c.auth, c.config)
+	conn, err := c.config.open(ctx)
 	if err != nil {
 		return nil, err
 	}

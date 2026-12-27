@@ -268,7 +268,7 @@ func TestDSNOptions(t *testing.T) {
 		"parseTime": {"true"}, "loc": {"Europe/Madrid"},
 		"ssl": {"true"}, "sslca": {"/ca.pem"},
 		"connectTimeout": {"5s"}, "socketTimeout": {"1m30s"}, "httpTimeout": {"2m"}, "pollInterval": {"50ms"},
-		"serverTimeout":      {"true"},
+		"connectRetries": {"3"}, "connectRetryInterval": {"4s"}, "serverTimeout": {"true"}, "zooKeeperNamespace": {"hive"},
 		"hive.exec.parallel": {"true"},
 	}
 	dsn, err := ParseDSN("hive://host/db?" + options.Encode())
@@ -282,14 +282,14 @@ func TestDSNOptions(t *testing.T) {
 	if want := []time.Duration{5 * time.Second, 90 * time.Second, 2 * time.Minute, 50 * time.Millisecond}; !reflect.DeepEqual(got, want) {
 		t.Errorf("got the times %v, want %v", got, want)
 	}
-	if !dsn.ServerTimeout {
+	if dsn.ConnectRetries != 3 || dsn.ConnectRetryInterval != 4*time.Second || !dsn.ServerTimeout || dsn.Host != "host" || dsn.ZooKeeper != nil {
 		t.Errorf("got %+v", dsn)
 	}
 	if want := map[string]string{"hive.exec.parallel": "true"}; !reflect.DeepEqual(dsn.HiveConfiguration, want) {
 		t.Errorf("only the Hive properties should be sent to the server: %v", dsn.HiveConfiguration)
 	}
 	for _, option := range []string{"ssl=yes", "parseTime=yes", "loc=Mars/Base", "connectTimeout=10", "socketTimeout=0s", "httpTimeout=-1s", "pollInterval=soon",
-		"serverTimeout=10s"} {
+		"connectRetries=-1", "connectRetries=many", "connectRetryInterval=5", "serverTimeout=10s", "serviceDiscoveryMode=zooKeeperHA"} {
 		name, _, _ := strings.Cut(option, "=")
 		_, err := sql.Open("hive", "hive://host/db?"+option)
 		expectError(t, err, "invalid "+name)
@@ -313,8 +313,8 @@ func TestConfiguration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := fromDSN.(*connector).config; !reflect.DeepEqual(got, expected) {
-		t.Errorf("from the DSN: got %+v, want %+v", got, expected)
+	if got, err := fromDSN.(*connector).config.connectConfiguration(); err != nil || !reflect.DeepEqual(got, expected) {
+		t.Errorf("from the DSN: got %+v, want %+v, error: %v", got, expected, err)
 	}
 	defaults := newConnectConfiguration()
 	defaults.Service = "hive"
