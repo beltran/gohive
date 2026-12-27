@@ -2,7 +2,7 @@
 [![Build Status](https://api.travis-ci.com/beltran/gohive.svg?branch=master)](https://app.travis-ci.com/beltran/gohive) [![Coverage Status](https://img.shields.io/coverallsCoverage/github/beltran/gohive?branch=master)](https://coveralls.io/github/beltran/gohive?branch=master)
 
 
-GoHive is a driver for Hive, the [Spark Distributed SQL Engine](https://spark.apache.org/docs/latest/sql-distributed-sql-engine.html) and [Impala](https://impala.apache.org) in go that supports connection mechanisms KERBEROS(Gssapi Sasl), NONE(Plain Sasl), LDAP, CUSTOM and NOSASL, both for binary and HTTP transport, with and without SSL. The kerberos mechanism will pick a different authentication level depending on `hive.server2.thrift.sasl.qop`.
+GoHive is a driver for Hive, the [Spark Distributed SQL Engine](https://spark.apache.org/docs/latest/sql-distributed-sql-engine.html), [Kyuubi](https://kyuubi.apache.org), [Flink 1.20](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/table/sql-gateway/hiveserver2/) (only NOSASL with binary transport) and [Impala](https://impala.apache.org) in go that supports connection mechanisms KERBEROS(Gssapi Sasl), NONE(Plain Sasl), LDAP, CUSTOM and NOSASL, both for binary and HTTP transport, with and without SSL. The kerberos mechanism will pick a different authentication level depending on `hive.server2.thrift.sasl.qop`.
 
 GoHive also offers support to query the Hive metastore with various authentication mechanisms, including KERBEROS.
 

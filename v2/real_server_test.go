@@ -183,7 +183,7 @@ func TestRealServerRows(t *testing.T) {
 func TestRealServerExecWaits(t *testing.T) {
 	db := openRealServer(t, nil)
 	table := newTable(t, db)
-	mustExec(t, db, slowInsert(table, 2*time.Second))
+	mustExec(t, db, slowInsert(table, time.Second))
 	var count int
 	if err := db.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil || count != 1 {
 		t.Errorf("got %d rows, want 1, error: %v", count, err)
@@ -219,11 +219,11 @@ func TestRealServerSlowQuery(t *testing.T) {
 	db := openRealServer(t, impalaOptions)
 	var count int
 	start := time.Now()
-	if err := db.QueryRow(slowQuery(2 * time.Second)).Scan(&count); err != nil {
+	if err := db.QueryRow(slowQuery(time.Second)).Scan(&count); err != nil {
 		t.Error(err)
 	}
-	if elapsed := time.Since(start); elapsed < 2*time.Second {
-		t.Errorf("it should take 2 seconds, not %v", elapsed)
+	if elapsed := time.Since(start); elapsed < time.Second {
+		t.Errorf("it should take 1 second, not %v", elapsed)
 	}
 }
 
@@ -271,7 +271,7 @@ func TestRealServerErrors(t *testing.T) {
 }
 
 func TestRealServerDatabase(t *testing.T) {
-	const name = "real_server_database"
+	const name = "real_server_database_v2" // The tests of v1 run at the same time
 	db := openRealServer(t, nil)
 	mustExec(t, db, "CREATE DATABASE IF NOT EXISTS "+name)
 	defer db.Exec("DROP DATABASE " + name)
