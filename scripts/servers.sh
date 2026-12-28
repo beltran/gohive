@@ -49,6 +49,14 @@ function wait_for() {
     return 1
 }
 
+function zookeeper() {
+    # zookeeper IMAGE. The images of Hive have its files
+    run zookeeper -p 2181:2181 --entrypoint bash "$1" -c "
+        printf 'tickTime=2000\ndataDir=/tmp/zookeeper\nclientPort=2181\n' > /tmp/zoo.cfg
+        exec java -cp '/opt/hive/lib/*:/opt/hadoop/share/hadoop/common/lib/*' org.apache.zookeeper.server.ZooKeeperServerMain /tmp/zoo.cfg"
+    wait_for zookeeper 2181
+}
+
 function run_tests() {
     # run_tests ADDRESS AUTH TRANSPORT. Both modules at the same time, the output of v2 is shown at the end
     export SERVER_ADDRESS=$1 AUTH=$2 TRANSPORT=$3
@@ -84,10 +92,12 @@ function hive() {
         run_tests 127.0.0.1:10000 NONE binary
         return
     fi
-    run hive -p 10000:10000 -p 10001:10001 -e SERVICE_NAME=hiveserver2 \
-        -e SERVICE_OPTS=-Dhive.server2.transport.mode=all "apache/hive:$1"
+    zookeeper "apache/hive:$1"
+    run hive -p 10000:10000 -p 10001:10001 -e SERVICE_NAME=hiveserver2 -e SERVICE_OPTS="-Dhive.server2.transport.mode=all \
+        -Dhive.server2.support.dynamic.service.discovery=true -Dhive.zookeeper.quorum=zookeeper" "apache/hive:$1"
     wait_for hive 10000
     wait_for hive 10001
+    export ZOOKEEPER=127.0.0.1:2181
     run_tests 127.0.0.1:10000 NONE binary
     run_tests 127.0.0.1:10001 NONE http
 }
@@ -107,10 +117,11 @@ function spark() {
 }
 
 function kyuubi() {
-    # It starts Spark with the first connection
-    run kyuubi -p 10009:10009 -p 10010:10010 -v "$PWD/scripts/kyuubi:/opt/kyuubi/conf:ro" "apache/kyuubi:$1-spark"
+    # It starts Spark with the first connection, and it has its own ZooKeeper
+    run kyuubi -p 10009:10009 -p 10010:10010 -p 2181:2181 -v "$PWD/scripts/kyuubi:/opt/kyuubi/conf:ro" "apache/kyuubi:$1-spark"
     wait_for kyuubi 10009
     wait_for kyuubi 10010
+    export ZOOKEEPER=127.0.0.1:2181 ZOOKEEPER_NAMESPACE=kyuubi
     run_tests 127.0.0.1:10009 NONE binary
     run_tests 127.0.0.1:10010 NONE http
 }

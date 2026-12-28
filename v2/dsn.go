@@ -37,6 +37,13 @@ type DSN struct {
 	SocketTimeout     time.Duration
 	HTTPTimeout       time.Duration
 	PollInterval      time.Duration
+	// ZooKeeper has the addresses of the DSN if serviceDiscoveryMode is zooKeeper. Then Host and Port are empty, and also
+	// Auth, TransportMode and Service if they aren't in the DSN.
+	ZooKeeper            []string
+	ZooKeeperNamespace   string
+	ConnectRetries       int
+	ConnectRetryInterval time.Duration // 0 if it isn't set
+	ServerTimeout        bool
 }
 
 // parseError explains why a DSN can't be parsed. The error of url.Parse has the password, so it's removed from the
@@ -52,10 +59,28 @@ func parseError(dsn string, err error) error {
 		return err
 	}
 	dsn = scheme + username + ":xxxxx" + dsn[end:]
-	if _, err := url.Parse(dsn); err != nil {
+	if _, err := parseURLs(dsn); err != nil {
 		return err
 	}
 	return fmt.Errorf("can't parse %q. The special characters of the password have to be percent-encoded, url.UserPassword does it", dsn)
+}
+
+// parseURLs returns the DSN with each one of its addresses. They are parsed one by one because Go 1.26.0 doesn't accept
+// more than one with a port.
+func parseURLs(dsn string) (urls []*url.URL, err error) {
+	start, end := len("hive://"), len(dsn)
+	if i := strings.IndexAny(dsn[start:], "/?#"); i >= 0 {
+		end = start + i
+	}
+	start += strings.LastIndex(dsn[start:end], "@") + 1
+	for _, address := range strings.Split(dsn[start:end], ",") {
+		u, err := url.Parse(dsn[:start] + address + dsn[end:])
+		if err != nil {
+			return nil, err
+		}
+		urls = append(urls, u)
+	}
+	return urls, nil
 }
 
 // ParseDSN parses a DSN string into a DSN struct
@@ -66,10 +91,11 @@ func ParseDSN(dsn string) (*DSN, error) {
 	}
 
 	// Do NOT remove the "hive://" prefix; let url.Parse handle it
-	u, err := url.Parse(dsn)
+	urls, err := parseURLs(dsn)
 	if err != nil {
 		return nil, fmt.Errorf("invalid DSN format: %v", parseError(dsn, err))
 	}
+	u := urls[0]
 
 	// Create a new DSN struct
 	parsedDSN := &DSN{
@@ -102,6 +128,36 @@ func ParseDSN(dsn string) (*DSN, error) {
 
 	// Parse query parameters
 	query := u.Query()
+	switch mode := query.Get("serviceDiscoveryMode"); strings.ToLower(mode) {
+	case "", "none":
+		if len(urls) > 1 {
+			return nil, fmt.Errorf("several addresses are only supported with serviceDiscoveryMode=zooKeeper")
+		}
+	case "zookeeper":
+		for _, u := range urls {
+			if u.Host == "" {
+				return nil, fmt.Errorf("the address of ZooKeeper is empty")
+			}
+			parsedDSN.ZooKeeper = append(parsedDSN.ZooKeeper, u.Host)
+		}
+		parsedDSN.ZooKeeperNamespace = query.Get("zooKeeperNamespace")
+		// The servers say these ones
+		parsedDSN.Host, parsedDSN.Port, parsedDSN.Auth, parsedDSN.TransportMode, parsedDSN.Service = "", 0, "", "", ""
+	default:
+		return nil, fmt.Errorf("invalid serviceDiscoveryMode %q: only zooKeeper is supported", mode)
+	}
+	if retries := query.Get("connectRetries"); retries != "" {
+		parsedDSN.ConnectRetries, err = strconv.Atoi(retries)
+		if err != nil || parsedDSN.ConnectRetries < 0 {
+			return nil, fmt.Errorf("invalid connectRetries %q: it has to be a number", retries)
+		}
+	}
+	if serverTimeout := query.Get("serverTimeout"); serverTimeout != "" {
+		parsedDSN.ServerTimeout, err = strconv.ParseBool(serverTimeout)
+		if err != nil {
+			return nil, fmt.Errorf("invalid serverTimeout %q: it has to be true or false", serverTimeout)
+		}
+	}
 	if auth := query.Get("auth"); auth != "" {
 		parsedDSN.Auth = auth
 	}
@@ -162,6 +218,8 @@ func ParseDSN(dsn string) (*DSN, error) {
 		"socketTimeout":  &parsedDSN.SocketTimeout,
 		"httpTimeout":    &parsedDSN.HTTPTimeout,
 		"pollInterval":   &parsedDSN.PollInterval,
+
+		"connectRetryInterval": &parsedDSN.ConnectRetryInterval,
 	}
 	for name, duration := range durations {
 		if value := query.Get(name); value != "" {
@@ -177,7 +235,8 @@ func ParseDSN(dsn string) (*DSN, error) {
 		// Skip standard parameters
 		if key == "auth" || key == "transport" || key == "service" ||
 			key == "httpPath" || key == "ssl" || key == "sslca" || key == "sslcert" || key == "sslkey" || key == "sslinsecureskipverify" ||
-			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" || durations[key] != nil {
+			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" ||
+			key == "serviceDiscoveryMode" || key == "zooKeeperNamespace" || key == "connectRetries" || key == "serverTimeout" || durations[key] != nil {
 			continue
 		}
 		if len(values) > 0 {

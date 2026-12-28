@@ -36,7 +36,10 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		return nil, err
 	}
 
-	config, err := Config{
+	config := Config{
+		Host:              dsn.Host,
+		Port:              dsn.Port,
+		Auth:              dsn.Auth,
 		Username:          dsn.Username,
 		Password:          dsn.Password,
 		Database:          dsn.Database,
@@ -57,25 +60,29 @@ func (d *Driver) OpenConnector(name string) (driver.Connector, error) {
 		SocketTimeout:     dsn.SocketTimeout,
 		HTTPTimeout:       dsn.HTTPTimeout,
 		PollInterval:      dsn.PollInterval,
-	}.connectConfiguration()
-	if err != nil {
+
+		ZooKeeper:            dsn.ZooKeeper,
+		ZooKeeperNamespace:   dsn.ZooKeeperNamespace,
+		ConnectRetries:       dsn.ConnectRetries,
+		ConnectRetryInterval: dsn.ConnectRetryInterval,
+		ServerTimeout:        dsn.ServerTimeout,
+	}
+	// The files are only read once
+	if config.TLSConfig, err = config.tlsConfig(); err != nil {
 		return nil, err
 	}
-	return &connector{host: dsn.Host, port: dsn.Port, auth: dsn.Auth, config: config}, nil
+	return &connector{config: config}, nil
 }
 
 // connector implements driver.Connector
 type connector struct {
-	host   string
-	port   int
-	auth   string
-	config *connectConfiguration
+	config Config
 }
 
 // Connect returns a connection to the database.
 func (c *connector) Connect(ctx context.Context) (driver.Conn, error) {
 	// Connect to Hive
-	conn, err := connect(ctx, c.host, c.port, c.auth, c.config)
+	conn, err := c.config.open(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -216,13 +223,14 @@ func (c *sqlConnection) ExecContext(ctx context.Context, query string, args []dr
 	}
 
 	cursor := c.conn.cursor()
+	cursor.options = statementOptionsFrom(ctx)
 	cursor.exec(ctx, query)
 	if cursor.error() != nil {
 		return nil, cursor.error()
 	}
 	// The operation uses resources in the server until it's closed
 	defer cursor.close(ctx)
-	if !c.conn.isAsync(ctx) {
+	if !cursor.isAsync(ctx) {
 		// Otherwise exec has already waited
 		if err := cursor.waitForCompletion(ctx); err != nil {
 			return nil, err
@@ -250,6 +258,7 @@ func (c *sqlConnection) QueryContext(ctx context.Context, query string, args []d
 	}
 
 	cursor := c.conn.cursor()
+	cursor.options = statementOptionsFrom(ctx)
 	cursor.exec(ctx, query)
 	if cursor.error() != nil {
 		return nil, cursor.error()

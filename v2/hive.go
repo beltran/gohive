@@ -6,10 +6,13 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/cookiejar"
+	"net/http/httptrace"
 	"os/user"
 	"regexp"
 	"strconv"
@@ -28,7 +31,6 @@ import (
 )
 
 const defaultFetchSize int64 = 1000
-const zookeeperDefaultNamespace = "hiveserver2"
 const defaultMaxLength = 16384000
 
 // closeSessionTimeout limits how long it can take to close the session when closing
@@ -70,6 +72,8 @@ type connection struct {
 	gracePeriod time.Duration
 	// The connection doesn't work anymore, see abortableClient
 	broken atomic.Bool
+	// The name of the server, empty until it's needed. See serverName
+	product string
 }
 
 // connectConfiguration is the configuration for the connection
@@ -86,7 +90,6 @@ type connectConfiguration struct {
 	TransportMode        string
 	HTTPPath             string
 	TLSConfig            *tls.Config
-	ZookeeperNamespace   string
 	Database             string
 	ConnectTimeout       time.Duration
 	SocketTimeout        time.Duration
@@ -95,6 +98,8 @@ type connectConfiguration struct {
 	DisableKeepAlives    bool
 	ParseTime            bool
 	Loc                  *time.Location
+	// Send the time that the context has left to the server, for it to stop the statement
+	ServerTimeout bool
 	// Maximum length of the data in bytes. Used for SASL.
 	MaxSize uint32
 }
@@ -111,7 +116,6 @@ func newConnectConfiguration() *connectConfiguration {
 		TransportMode:        "binary",
 		HTTPPath:             "cliservice",
 		TLSConfig:            nil,
-		ZookeeperNamespace:   zookeeperDefaultNamespace,
 		MaxSize:              defaultMaxLength,
 		Loc:                  time.UTC,
 	}
@@ -164,38 +168,34 @@ func connect(ctx context.Context, host string, port int, auth string,
 	return innerConnect(ctx, host, port, auth, configuration)
 }
 
-func parseHiveServer2Info(hsInfos []string) []map[string]string {
-	results := make([]map[string]string, len(hsInfos))
-	actualCount := 0
+// retryableError is one that isNetworkError can't recognize by its type.
+type retryableError struct {
+	error
+}
 
-	for _, hsInfo := range hsInfos {
-		validFormat := false
-		node := make(map[string]string)
+func (e retryableError) Unwrap() error {
+	return e.error
+}
 
-		for _, param := range strings.Split(hsInfo, ";") {
-			kvPair := strings.Split(param, "=")
-			if len(kvPair) < 2 {
-				break
-			}
-			if kvPair[0] == "serverUri" {
-				hostAndPort := strings.Split(kvPair[1], ":")
-				if len(hostAndPort) == 2 {
-					node["host"] = hostAndPort[0]
-					node["port"] = hostAndPort[1]
-					validFormat = len(node["host"]) != 0 && len(node["port"]) != 0
-				} else {
-					break
-				}
-			} else {
-				node[kvPair[0]] = kvPair[1]
-			}
-		}
-		if validFormat {
-			results[actualCount] = node
-			actualCount++
-		}
+// isNetworkError returns whether connecting again, or to another server, could work. It has to be false if the server
+// has replied something, like a wrong password: repeating it could lock the account. And also if it takes too long to
+// reply to the login, because it could be opening a session each time.
+func isNetworkError(err error) bool {
+	var retryable retryableError
+	if errors.As(err, &retryable) {
+		return true
 	}
-	return results[0:actualCount]
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "dial":
+			return true
+		case "remote error", "local error": // The alerts of TLS
+			return false
+		}
+		return !opErr.Timeout()
+	}
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 }
 
 // dial opens a TCP connection, honoring the custom dial function if there is one
@@ -206,7 +206,11 @@ func (c *connectConfiguration) dial(ctx context.Context, network, addr string) (
 		defer cancel()
 	}
 	if c.DialContext != nil {
-		return c.DialContext(ctx, network, addr)
+		conn, err := c.DialContext(ctx, network, addr)
+		if err != nil {
+			err = retryableError{err} // It can be of any type, the ones of net.Dialer are net.OpError
+		}
+		return conn, err
 	}
 	return (&net.Dialer{}).DialContext(ctx, network, addr)
 }
@@ -232,6 +236,9 @@ func dialBinary(ctx context.Context, host string, port int, configuration *conne
 	tlsConn := tls.Client(netConn, tlsConfig)
 	if err := tlsConn.HandshakeContext(ctx); err != nil {
 		netConn.Close()
+		if ctx.Err() != nil {
+			err = retryableError{err} // It took too long, but nothing has been sent yet
+		}
 		return nil, err
 	}
 	return tlsConn, nil
@@ -409,12 +416,21 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 		return nil, err
 	}
 
+	opened := make(chan struct{}) // It's closed when the server has replied to the request for a session
+	var opening bool
 	stop := conn.abortWhenDone(ctx)
 	defer func() {
-		if !stop() {
+		// The context may have ended without having called closeSocket yet, then stop returns true
+		if !stop() || ctx.Err() != nil {
 			// The connection was aborted. The server may not be replying, don't wait for it.
 			result, err = nil, ctx.Err()
-			go conn.close()
+			conn.closeSocket()
+			go func() {
+				if opening {
+					<-opened // To close the session too
+				}
+				conn.close()
+			}()
 		} else if err != nil {
 			conn.close()
 		}
@@ -434,9 +450,36 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	openSession.Configuration = configuration.HiveConfiguration
 	openSession.Username = &configuration.Username
 	openSession.Password = &configuration.Password
-	response, err := conn.client.OpenSession(ctx, openSession)
-	if err != nil {
-		return nil, err
+
+	// In http mode the session stays open in the server if the context interrupts the request, because its ID is lost.
+	// So it goes on without the caller. In binary mode the socket is closed, and that also closes the session.
+	var response *hiveserver.TOpenSessionResp
+	var openErr error
+	var connected atomic.Bool // Only in http mode, in binary mode it already is
+	opening = true
+	go func() {
+		defer close(opened)
+		requestCtx, stop := withGracePeriod(ctx, closeSessionTimeout)
+		defer stop()
+		requestCtx = httptrace.WithClientTrace(requestCtx, &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		})
+		response, openErr = conn.client.OpenSession(requestCtx, openSession)
+		if openErr == nil && success(safeStatus(response.GetStatus())) {
+			conn.sessionHandle = response.SessionHandle
+		}
+	}()
+	select {
+	case <-opened:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if openErr != nil {
+		var netErr net.Error
+		if conn.httpClient != nil && !connected.Load() && errors.As(openErr, &netErr) && netErr.Timeout() {
+			openErr = retryableError{openErr} // It took too long, but nothing has been sent yet
+		}
+		return nil, openErr
 	}
 	if !success(safeStatus(response.GetStatus())) {
 		return nil, newStatusError("Error opening the session", response.GetStatus())
@@ -444,14 +487,14 @@ func innerConnect(ctx context.Context, host string, port int, auth string,
 	if response.SessionHandle == nil {
 		return nil, errors.New("Error opening the session: the server didn't return a session")
 	}
-	conn.sessionHandle = response.SessionHandle
 
 	if configuration.Database != "" {
 		cursor := conn.cursor()
-		defer cursor.close(ctx)
 		cursor.exec(ctx, "USE "+quoteDatabase(configuration.Database))
-		if cursor.Err != nil {
-			return nil, cursor.Err
+		err := cursor.Err
+		cursor.close(ctx) // Before setting gracePeriod, that would make it wait longer than the context
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -546,8 +589,7 @@ type cursor struct {
 	// The numbers of the types of the columns, like the 10 of a VARCHAR(10). It's filled with descriptionData.
 	typeQualifiers []map[string]*hiveserver.TTypeQualifierValue
 
-	// Caller is responsible for managing this channel
-	Logs chan<- []string
+	options statementOptions
 }
 
 // exec issues a synchronous query.
@@ -565,7 +607,8 @@ func (c *cursor) execute(ctx context.Context, query string) {
 		return
 	}
 
-	if c.conn.isAsync(ctx) {
+	c.reportQueryID(ctx)
+	if c.isAsync(ctx) {
 		if err := c.waitForCompletion(ctx); err != nil {
 			// The caller won't get anything to close, so the operation has to be closed here
 			c.resetState(ctx)
@@ -573,16 +616,6 @@ func (c *cursor) execute(ctx context.Context, query string) {
 			c.state = _FINISHED
 			return
 		}
-	}
-
-	// Flush logs after execution is finished
-	if c.Logs != nil {
-		logs := c.fetchLogs()
-		if c.error() != nil {
-			c.state = _ASYNC_ENDED
-			return
-		}
-		c.Logs <- logs
 	}
 
 	// If there is no result set the state is already finished, there is nothing to fetch
@@ -605,9 +638,11 @@ func (c *cursor) handleDoneContext(ctx context.Context) {
 }
 
 // isAsync returns whether the server should reply as soon as a statement starts, instead of when it finishes. It's
-// needed if the context can end, to cancel the statement, and if there's a timeout for each request.
-func (c *connection) isAsync(ctx context.Context) bool {
-	return ctx.Done() != nil || c.configuration.SocketTimeout > 0 || c.configuration.HttpTimeout > 0
+// needed if the context can end, to cancel the statement, if there's a timeout for each request, and to report something
+// while it runs.
+func (c *cursor) isAsync(ctx context.Context) bool {
+	return ctx.Done() != nil || c.conn.configuration.SocketTimeout > 0 || c.conn.configuration.HttpTimeout > 0 ||
+		c.options.onQueryID != nil || c.options.onLog != nil
 }
 
 // withGracePeriod returns a context that ends some time after ctx does, for the requests that ctx shouldn't
@@ -633,7 +668,12 @@ func (c *cursor) executeSync(ctx context.Context, query string) {
 	c.conn.clientMu.Lock()
 	executeReq.SessionHandle = c.conn.sessionHandle
 	executeReq.Statement = query
-	executeReq.RunAsync = c.conn.isAsync(ctx)
+	executeReq.ConfOverlay = c.options.settings
+	executeReq.RunAsync = c.isAsync(ctx)
+	if deadline, ok := ctx.Deadline(); ok && c.conn.configuration.ServerTimeout {
+		// In seconds, rounded up: 0 is without a limit
+		executeReq.QueryTimeout = max(1, int64(math.Ceil(time.Until(deadline).Seconds())))
+	}
 	var responseExecute *hiveserver.TExecuteStatementResp = nil
 
 	requestCtx, stop := withGracePeriod(ctx, c.conn.gracePeriod)
@@ -702,22 +742,31 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 			c.state = _ASYNC_ENDED
 		}
 		c.modifiedRows = response.NumModifiedRows
+		c.reportLogs(ctx, !isRunning(response.OperationState))
 		if response.OperationState == nil {
 			return nil
 		}
 
 		switch *response.OperationState {
-		case hiveserver.TOperationState_INITIALIZED_STATE, hiveserver.TOperationState_PENDING_STATE, hiveserver.TOperationState_RUNNING_STATE:
 		case hiveserver.TOperationState_ERROR_STATE, hiveserver.TOperationState_CANCELED_STATE,
 			hiveserver.TOperationState_CLOSED_STATE, hiveserver.TOperationState_TIMEDOUT_STATE:
-			return HiveError{
+			err := HiveError{
 				Message:   response.GetErrorMessage(),
 				ErrorCode: int(response.GetErrorCode()),
 				SQLState:  response.GetSqlState(),
 				text: fmt.Sprintf("Error while executing query: %s SqlState:%s ErrorCode:%d ErrorMessage:%s",
 					response.OperationState, response.GetSqlState(), response.GetErrorCode(), response.GetErrorMessage()),
 			}
-		default:
+			// Kyuubi says that it was canceled
+			deadline, ok := ctx.Deadline()
+			expired := ok && !time.Now().Before(deadline) && *response.OperationState == hiveserver.TOperationState_CANCELED_STATE
+			if expired || *response.OperationState == hiveserver.TOperationState_TIMEDOUT_STATE {
+				// The message of the server is empty
+				return fmt.Errorf("%w (%w)", err, context.DeadlineExceeded)
+			}
+			return err
+		}
+		if !isRunning(response.OperationState) {
 			return nil
 		}
 
@@ -729,32 +778,10 @@ func (c *cursor) waitForCompletion(ctx context.Context) error {
 	}
 }
 
-// fetchLogs returns all the Hive execution logs for the latest query up to the current point
-func (c *cursor) fetchLogs() []string {
-	logRequest := hiveserver.NewTFetchResultsReq()
-	logRequest.OperationHandle = c.operationHandle
-	logRequest.Orientation = hiveserver.TFetchOrientation_FETCH_NEXT
-	c.conn.clientMu.Lock()
-	logRequest.MaxRows = c.conn.configuration.FetchSize
-	// FetchType 1 is "logs"
-	logRequest.FetchType = 1
-
-	resp, err := c.conn.client.FetchResults(context.Background(), logRequest)
-	c.conn.clientMu.Unlock()
-	if err != nil || resp == nil || resp.Results == nil {
-		c.Err = err
-		return nil
-	}
-
-	// resp contains 1 row, with a column for each line in the log
-	cols := resp.Results.GetColumns()
-	var logs []string
-
-	for _, col := range cols {
-		logs = append(logs, col.StringVal.Values...)
-	}
-
-	return logs
+// isRunning returns whether a statement hasn't finished. If the server doesn't say the state, it has.
+func isRunning(state *hiveserver.TOperationState) bool {
+	return state != nil && (*state == hiveserver.TOperationState_INITIALIZED_STATE ||
+		*state == hiveserver.TOperationState_PENDING_STATE || *state == hiveserver.TOperationState_RUNNING_STATE)
 }
 
 func success(status *hiveserver.TStatus) bool {

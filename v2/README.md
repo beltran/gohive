@@ -193,6 +193,35 @@ defer db.Close()
 
 Any of them turns on TLS, also without `ssl=true`.
 
+### Connect through ZooKeeper
+When several servers are registered in ZooKeeper (`hive.server2.support.dynamic.service.discovery = true`), the DSN has the addresses of ZooKeeper instead:
+``` go
+db, err := sql.Open("hive", "hive://myUsername:myPassword@zk1.example.com:2181,zk2.example.com:2181/default?serviceDiscoveryMode=zooKeeper&zooKeeperNamespace=hiveserver2")
+```
+- Each connection goes to one of the servers, chosen at random. If it can't be reached in 5 seconds, or in `connectTimeout`, the driver tries the others.
+- The servers publish `auth` (only if it's KERBEROS or NOSASL), `transport`, `httpPath`, `service` and if they use TLS. The options in the DSN have priority, and the servers that don't have its `transport` are ignored.
+- `zooKeeperNamespace` is `hive.server2.zookeeper.namespace`, `hiveserver2` by default.
+- Kyuubi registers in `kyuubi`, but only its binary port. It publishes the options only with `kyuubi.ha.zookeeper.publish.configs=true`.
+- The port of ZooKeeper is 2181 if the address doesn't have it.
+- `serviceDiscoveryMode=zooKeeperHA` and a ZooKeeper that needs TLS aren't supported.
+
+In `Config` (see [Programmatic Connection](#programmatic-connection-hiveconnector)) they are `ZooKeeper`, with a list of addresses, and `ZooKeeperNamespace`.
+
+## Settings, query ID and logs of a statement
+They go in the context of the statement:
+``` go
+ctx = gohive.WithSettings(ctx, map[string]string{"hive.exec.parallel": "true"})
+ctx = gohive.WithQueryID(ctx, func(id string) { log.Println("running", id) })
+ctx = gohive.WithLogs(ctx, func(line string) { log.Println(line) })
+rows, err := db.QueryContext(ctx, "SELECT count(*) FROM my_table")
+```
+- `WithSettings` only changes that statement. In Impala they are the query options. Spark and Kyuubi ignore them without an error, so there use `SET` in a `sql.Conn`.
+- `WithQueryID` gives the ID that finds the statement in the logs of the server, before it finishes. In Spark it's the same for all the statements of a connection, and Flink doesn't have it.
+- `WithLogs` gives each line that the server logs while the statement runs, also if it fails. Hive and Kyuubi have them. They can take some seconds to arrive.
+- The statement waits for the functions, so they shouldn't take long, and they can't use the same `sql.Conn`.
+
+The settings for all the statements go in the DSN, like `?hive.exec.parallel=true`. Don't write `SET a=1; SELECT ...` in one string: Hive takes everything after the `=` as the value, so the query doesn't run and there's no error.
+
 ## Reading big results
 The driver gets the rows in groups of 1000. When the network is slow, reading a big result is faster with bigger groups:
 ``` go
@@ -216,6 +245,14 @@ A statement can take longer than `socketTimeout` or `httpTimeout`, because the d
 
 `pollInterval=1s` (`PollInterval`) is how often the driver asks if a statement has finished, 200 ms by default.
 
+### In the server
+When the context of a statement ends, the driver cancels it. If the program dies or loses the network it can't, and the server may go on. With `serverTimeout=true` (`ServerTimeout`) the driver sends the time that the context has left, and the server stops the statement by itself. It works with Hive, Spark and Kyuubi. Impala ignores it, and Flink rejects the statements that have a limit.
+
+## Retries
+With `connectRetries=3` (`ConnectRetries`) the driver tries again up to 3 times when it can't connect because of the network, for example while a server restarts. It waits `connectRetryInterval` (`ConnectRetryInterval`) between them, `1s` by default. With ZooKeeper, each time it reads the servers again, and it also waits for one if there aren't any.
+
+What the server rejects isn't repeated, because a wrong password could lock the account. A login that takes longer than `socketTimeout` or `httpTimeout` isn't either, because the server could open a session each time. And neither are the statements, because an `INSERT` could run twice.
+
 ## Proxies and tunnels
 `DialContext` in `Config` opens the connections, for example through SSH:
 ``` go
@@ -225,6 +262,7 @@ db := gohive.OpenDB(gohive.Config{
     DialContext: sshClient.DialContext,
 })
 ```
+With ZooKeeper it also opens the connections to it.
 
 ## What Hive doesn't have
 - `RowsAffected` only works with Hive 4. The other servers don't say how many rows a statement has changed, so it returns an error.

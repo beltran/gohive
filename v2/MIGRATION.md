@@ -95,12 +95,10 @@ func main() {
 }
 ```
 
-### 2. Unsupported Features
+### 2. ZooKeeper and logs
 
-The following features from version 1.x are not supported at the moment in version 2.0:
-
-- Connection via Zookeeper
-- Log Fetching
+- `ConnectZookeeper` is `serviceDiscoveryMode=zooKeeper` in the connection string, see the [README](README.md#connect-through-zookeeper). If a server rejects the connection, for example because of the password, it doesn't try the others.
+- `cursor.Logs` and `cursor.FetchLogs` are `gohive.WithLogs`, see the [README](README.md#settings-query-id-and-logs-of-a-statement).
 
 ## Migration Steps
 
