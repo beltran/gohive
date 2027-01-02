@@ -1510,7 +1510,8 @@ func (c *connection) closeSocket() {
 // abortableClient interrupts the requests in binary mode when their context ends, and marks the connections that
 // can't be used after a request. In binary mode it's when the reply hasn't been read completely, because what's left
 // would be read as the reply to the next request. In http mode each reply is separate, it's when the server rejects
-// the connection.
+// the connection, and also when the reply to a statement is lost: the statement may be running, and without its handle
+// only closing the session stops it.
 type abortableClient struct {
 	thrift.TClient
 	conn *connection
@@ -1521,7 +1522,7 @@ func (c *abortableClient) Call(ctx context.Context, method string, args, result 
 	meta, err := c.TClient.Call(ctx, method, args, result)
 	interrupted := !stop()
 	if c.conn.netConn == nil {
-		if isRejection(err) {
+		if isRejection(err) || (method == "ExecuteStatement" && err != nil && !isReply(err)) {
 			c.conn.broken.Store(true)
 		}
 	} else if interrupted || (err != nil && !isReply(err)) {

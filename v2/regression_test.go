@@ -1554,7 +1554,7 @@ func TestHTTPErrors(t *testing.T) {
 				t.Fatal(err)
 			}
 			fails.Store(true)
-			if _, err := db.Exec("INSERT INTO t VALUES (1)"); err == nil {
+			if err := db.Ping(); err == nil {
 				t.Error("expected an error")
 			}
 			fails.Store(false)
@@ -1565,6 +1565,37 @@ func TestHTTPErrors(t *testing.T) {
 				if hive.openSessions != sessions {
 					t.Errorf("%d sessions were opened, want %d", hive.openSessions, sessions)
 				}
+			})
+		})
+	}
+}
+
+// If the reply to a statement is lost there's no handle to cancel it, and it may be running. In http mode the driver has
+// to close the session to stop it, in binary mode the server does it when the connection is closed.
+func TestLostReplyToStatement(t *testing.T) {
+	for name, option := range map[string]string{"timeout": "&httpTimeout=100ms", "proxy": ""} {
+		t.Run(name, func(t *testing.T) {
+			var fails atomic.Bool
+			hive := &fakeHive{onExecute: noResultSet}
+			db := openDB(t, httpDSN(hive.serveHTTP(t, func(w http.ResponseWriter, r *http.Request) {
+				if fails.Load() {
+					w.WriteHeader(http.StatusGatewayTimeout)
+				}
+			}))+option)
+			if err := db.Ping(); err != nil {
+				t.Fatal(err)
+			}
+			if name == "proxy" {
+				fails.Store(true)
+			} else {
+				hive.read(func() { hive.compileTime = 300 * time.Millisecond })
+			}
+			if _, err := db.Exec("INSERT INTO t VALUES (1)"); err == nil {
+				t.Error("expected an error")
+			}
+			eventually(t, "the session to be closed", func() (closed bool) {
+				hive.read(func() { closed = hive.closedSessions == 1 })
+				return
 			})
 		})
 	}
