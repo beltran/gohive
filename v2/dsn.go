@@ -127,7 +127,11 @@ func ParseDSN(dsn string) (*DSN, error) {
 	}
 
 	// Parse query parameters
-	query := u.Query()
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil && strings.Contains(strings.ToLower(u.RawQuery), "ssl") {
+		// The options that can't be read are ignored, but without these ones the password would be sent in plain text
+		return nil, fmt.Errorf("invalid options: %w", err)
+	}
 	switch mode := query.Get("serviceDiscoveryMode"); strings.ToLower(mode) {
 	case "", "none":
 		if len(urls) > 1 {
@@ -170,10 +174,10 @@ func ParseDSN(dsn string) (*DSN, error) {
 	if httpPath := query.Get("httpPath"); httpPath != "" {
 		parsedDSN.HTTPPath = httpPath
 	}
-	if ssl := query.Get("ssl"); ssl != "" {
-		parsedDSN.SSL, err = strconv.ParseBool(ssl)
+	if query.Has("ssl") { // Also without a value, to not connect without TLS by mistake
+		parsedDSN.SSL, err = strconv.ParseBool(query.Get("ssl"))
 		if err != nil {
-			return nil, fmt.Errorf("invalid ssl %q: it has to be true or false", ssl)
+			return nil, fmt.Errorf("invalid ssl %q: it has to be true or false", query.Get("ssl"))
 		}
 	}
 	if sslCA := query.Get("sslca"); sslCA != "" {
@@ -186,7 +190,10 @@ func ParseDSN(dsn string) (*DSN, error) {
 		parsedDSN.SSLKeyFile = sslKey
 	}
 	if sslInsecureSkip := query.Get("sslinsecureskipverify"); sslInsecureSkip != "" {
-		parsedDSN.SSLInsecureSkip = sslInsecureSkip == "true"
+		parsedDSN.SSLInsecureSkip, err = strconv.ParseBool(sslInsecureSkip)
+		if err != nil {
+			return nil, fmt.Errorf("invalid sslinsecureskipverify %q: it has to be true or false", sslInsecureSkip)
+		}
 	}
 	if fetchSize := query.Get("fetchSize"); fetchSize != "" {
 		parsedDSN.FetchSize, err = strconv.ParseInt(fetchSize, 10, 64)
@@ -238,6 +245,11 @@ func ParseDSN(dsn string) (*DSN, error) {
 			key == "fetchSize" || key == "maxSize" || key == "parseTime" || key == "loc" ||
 			key == "serviceDiscoveryMode" || key == "zooKeeperNamespace" || key == "connectRetries" || key == "serverTimeout" || durations[key] != nil {
 			continue
+		}
+		switch name := strings.ToLower(key); name {
+		case "ssl", "sslca", "sslcert", "sslkey", "sslinsecureskipverify":
+			// As a setting Hive would ignore it, and the connection wouldn't use TLS
+			return nil, fmt.Errorf("invalid option %q: it has to be %s", key, name)
 		}
 		if len(values) > 0 {
 			parsedDSN.HiveConfiguration[key] = values[0]

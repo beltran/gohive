@@ -319,6 +319,34 @@ func TestDSNOptions(t *testing.T) {
 	}
 }
 
+// If a wrong TLS option was ignored, the password would be sent in plain text.
+func TestWrongTLSOptions(t *testing.T) {
+	for option, expected := range map[string]string{
+		"ssl=true;sslca=/ca.pem":      "invalid options: invalid semicolon separator in query",
+		"ssl=true&sslca=/ca%zz.pem":   `invalid options: invalid URL escape "%zz"`,
+		"ssl":                         `invalid ssl ""`,
+		"SSL=true":                    `invalid option "SSL": it has to be ssl`,
+		"sslCA=/ca.pem":               `invalid option "sslCA": it has to be sslca`,
+		"sslInsecureSkipVerify=true":  `invalid option "sslInsecureSkipVerify": it has to be sslinsecureskipverify`,
+		"sslinsecureskipverify=never": `invalid sslinsecureskipverify "never"`,
+	} {
+		_, err := ParseDSN("hive://user:secret@host/db?" + option)
+		expectError(t, err, expected)
+	}
+	for option, skip := range map[string]bool{
+		"sslinsecureskipverify=1":     true,
+		"sslinsecureskipverify=True":  true,
+		"sslinsecureskipverify=false": false,
+		"sslinsecureskipverify=":      false,
+		"hive.a=50%":                  false, // The ones that aren't about TLS are still ignored
+	} {
+		dsn, err := ParseDSN("hive://user:secret@host/db?" + option)
+		if err != nil || dsn.SSLInsecureSkip != skip {
+			t.Errorf("%s: got %+v, error: %v", option, dsn, err)
+		}
+	}
+}
+
 // All the options have to get to the connection, from a DSN and from a Config.
 func TestConfiguration(t *testing.T) {
 	madrid, err := time.LoadLocation("Europe/Madrid")
