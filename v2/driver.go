@@ -9,7 +9,9 @@ import (
 	"io"
 	"math"
 	"reflect"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/beltran/gohive/v2/hiveserver"
@@ -399,23 +401,48 @@ func isTime(columnType string) bool {
 // parseTime reads a date or a timestamp, with fractions of a second or not. The ones that don't have a zone are in loc.
 func parseTime(text string, loc *time.Location) (time.Time, error) {
 	if len(text) <= len(time.DateOnly) {
-		return time.ParseInLocation(time.DateOnly, text, loc)
+		date, err := time.ParseInLocation(time.DateOnly, text, loc)
+		if err == nil && date.Format(time.DateOnly) != text {
+			// That day doesn't have a 00:00 in loc, because the clock goes forward then, and this is an hour of the day before.
+			// The day starts when the clock changes.
+			_, date = date.ZoneBounds()
+		}
+		return date, err
 	}
 	day, hour, _ := strings.Cut(text, " ")
 	hour, zone, hasZone := strings.Cut(hour, " ")
 	if !hasZone {
 		return time.ParseInLocation(time.DateTime, text, loc)
 	}
-	// The TIMESTAMP WITH LOCAL TIME ZONE of Hive ends in a zone, like UTC, Europe/Madrid or +01:00
-	if value, err := time.Parse(time.DateTime+" Z07:00", text); err == nil {
+	// The TIMESTAMP WITH LOCAL TIME ZONE of Hive ends in a zone, like UTC, Europe/Madrid, +01:00 or GMT+01:00
+	timestamp := day + " " + hour
+	if value, err := time.Parse(time.DateTime+" Z07:00", timestamp+" "+offsetPrefix.ReplaceAllString(zone, "$1")); err == nil {
 		return value.In(loc), nil
 	}
-	location, err := time.LoadLocation(zone)
+	location, err := loadLocation(zone)
 	if err != nil {
 		return time.Time{}, err
 	}
-	value, err := time.ParseInLocation(time.DateTime, day+" "+hour, location)
+	value, err := time.ParseInLocation(time.DateTime, timestamp, location)
 	return value.In(loc), err
+}
+
+// offsetPrefix is what Java can write before an offset.
+var offsetPrefix = regexp.MustCompile(`^(?:GMT|UTC|UT)([+-])`)
+
+// locations has the time zones that loadLocation has already read.
+var locations sync.Map
+
+// loadLocation is time.LoadLocation, but it only reads the file of each zone once. All the rows of a result have the same.
+func loadLocation(name string) (*time.Location, error) {
+	if location, ok := locations.Load(name); ok {
+		return location.(*time.Location), nil
+	}
+	location, err := time.LoadLocation(name)
+	if err == nil {
+		locations.Store(name, location)
+	}
+	return location, err
 }
 
 // ColumnTypeScanType returns the scan type for the given column index

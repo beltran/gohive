@@ -71,6 +71,10 @@ func TestParseTime(t *testing.T) {
 		{withZone, "2026-06-27 10:20:30.5 America/New_York", time.Date(2026, 6, 27, 16, 20, 30, 5e8, madrid)},
 		{withZone, "2026-12-27 10:20:30.0 +05:30", time.Date(2026, 12, 27, 5, 50, 30, 0, madrid)},
 		{withZone, "2026-12-27 10:20:30.0 Z", time.Date(2026, 12, 27, 11, 20, 30, 0, madrid)},
+		{withZone, "2026-12-27 10:20:30.0 GMT+08:00", time.Date(2026, 12, 27, 3, 20, 30, 0, madrid)},
+		{withZone, "2026-12-27 10:20:30.0 UTC-03:30", time.Date(2026, 12, 27, 14, 50, 30, 0, madrid)},
+		{withZone, "2026-12-27 10:20:30.0 UT+08:00", time.Date(2026, 12, 27, 3, 20, 30, 0, madrid)},
+		{withZone, "2026-12-27 10:20:30.0 Etc/GMT-8", time.Date(2026, 12, 27, 3, 20, 30, 0, madrid)},
 		{hiveserver.TTypeId_STRING_TYPE, "2026-12-27", "2026-12-27"},
 	} {
 		hive := textHive(test.columnType, test.text)
@@ -106,6 +110,25 @@ func TestParseTime(t *testing.T) {
 		var value time.Time
 		db := openDB(t, binaryDSN(hive.serveBinary(t, "127.0.0.1:0"))+"&parseTime=true")
 		expectError(t, db.QueryRow("SELECT a FROM t").Scan(&value), expected)
+	}
+}
+
+// In some zones there isn't a 00:00 the day that the clock goes forward.
+func TestParseDateWithoutMidnight(t *testing.T) {
+	for date, zone := range map[string]string{
+		"2026-09-06": "America/Santiago",
+		"2026-03-08": "America/Havana",
+		"2026-03-29": "Asia/Beirut",
+		"2018-11-04": "America/Sao_Paulo",
+	} {
+		loc, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := parseTime(date, loc)
+		if want := date + " 01:00:00"; err != nil || got.Format(time.DateTime) != want {
+			t.Errorf("%s in %s: got %v, want %s, error: %v", date, zone, got, want, err)
+		}
 	}
 }
 
